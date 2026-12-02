@@ -542,10 +542,11 @@ class BuildCacheWait(unittest.TestCase):
             cfg=SimpleNamespace(checkout=co, logdir=self.root / "logs", state=self.root / "state"),
             claims=SimpleNamespace(begin_branch_work=lambda *a: True),
             rs=SimpleNamespace(bust=lambda *a: None),
+            gh=SimpleNamespace(),
         )
         worker.counters = wu.Counters(worker.cfg)
         survey = SimpleNamespace(
-            open_prs=[SimpleNamespace(number=1434, head_owner="fork", head_repo="TauCeti", head_ref="branch")]
+            open_prs=[SimpleNamespace(number=1434, head_owner="fork", head_repo="TauCeti", head_ref="branch", labels=())]
         )
         real_run = subprocess.run
 

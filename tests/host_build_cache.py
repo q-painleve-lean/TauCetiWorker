@@ -216,11 +216,12 @@ elif args[0]=='rev-list': print('b'*40+'\\n'+'c'*40)
         cfg=SimpleNamespace(checkout=co, logdir=root / "logs", state=root / "state"),
         claims=SimpleNamespace(begin_branch_work=lambda *a: True),
         rs=SimpleNamespace(bust=lambda *a: None),
+        gh=SimpleNamespace(),
     )
     worker.counters = wu.Counters(worker.cfg)
     candidate = SimpleNamespace(pr=1434, head="a" * 40)
     survey = SimpleNamespace(
-        open_prs=[SimpleNamespace(number=1434, head_owner="fork", head_repo="TauCeti", head_ref="branch")]
+        open_prs=[SimpleNamespace(number=1434, head_owner="fork", head_repo="TauCeti", head_ref="branch", labels=())]
     )
     key = "ci-pr-1434"
     worker.counters.write("infra-fix-ci-1434", 99)

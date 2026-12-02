@@ -886,6 +886,9 @@ def _finish_checkout(cfg: Config, co: Path) -> bool:
     # Carry that exact base into verification rather than asking the standalone
     # verifier to rediscover a canonical remote (which defaults to GitHub).
     os.environ.pop("TAUCETI_VERIFY_BASE", None)
+    # A PR round sets this again for its own PR (work_units.export_large_refactor); no other
+    # round may inherit an earlier PR's verdict.
+    os.environ.pop("TAUCETI_LARGE_REFACTOR", None)
     with contextlib.suppress(subprocess.CalledProcessError):
         os.environ["TAUCETI_VERIFY_BASE"] = subprocess.check_output(
             ["git", "-C", str(co), "rev-parse", "--verify", "HEAD^{commit}"], text=True

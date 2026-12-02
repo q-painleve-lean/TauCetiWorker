@@ -905,6 +905,23 @@ class GitHub:
 
         return transport.shared_read(["target_marker_prs", "candidates-v3", self.repo, limit, search], fetch, ttl=120)
 
+    def large_refactor_approved(self, number: int, labels) -> bool:
+        """Whether PR `number` carries an admin-approved `large-refactor` label, by the same rule
+        as PR CI (`ci_git.large_refactor_approved`). Unreadable evidence counts as not approved,
+        so the review size caps stay in force."""
+        from tauceti_tools.assets.scripts import ci_git
+
+        def read_json(path):
+            result = self._gh(["api", path])
+            if result.returncode:
+                raise ValueError("large-refactor evidence is unavailable")
+            return json.loads(result.stdout)
+
+        try:
+            return ci_git.large_refactor_approved(read_json, self.repo, number, labels, 0)
+        except ValueError:
+            return False
+
     def target_queue_landed(self, number: int, branch: str) -> bool:
         from .target_landings import queue_landed
 

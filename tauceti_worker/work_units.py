@@ -2148,6 +2148,21 @@ def _refund_infra_failure(w, c, label: str, charged: tuple[str, ...]) -> None:
     raise NoProgress(f"{label} #{c.pr}: {reason} — not charged to the PR, will retry after back-off")
 
 
+def export_large_refactor(w, pr: int, labels) -> bool:
+    """Tell this round's local verification whether PR `pr` is an approved large refactor.
+
+    Local verification is offline, so the worker reads the label evidence and sets
+    `TAUCETI_LARGE_REFACTOR` for the agent, which lifts the review size caps exactly as PR CI
+    does for the same PR. Any other answer clears it, so the caps apply."""
+    approved = bool(getattr(w.gh, "large_refactor_approved", lambda *_: False)(pr, labels))
+    if approved:
+        os.environ["TAUCETI_LARGE_REFACTOR"] = "1"
+        log(f"  #{pr}: approved large-refactor; local review size caps lifted")
+    else:
+        os.environ.pop("TAUCETI_LARGE_REFACTOR", None)
+    return approved
+
+
 def _do_fixlike(
     w: Worker,
     sv: Survey,
@@ -2380,6 +2395,7 @@ def _do_fixlike(
             log(f"checkout failed for #{pr} — skipping this attempt")
             report_failure(f"{label} #{pr}: checkout preparation failed", code=1)
             return 1
+        export_large_refactor(w, pr, p.labels)
         co = w.cfg.checkout
         from .activity import current_round_id
 
