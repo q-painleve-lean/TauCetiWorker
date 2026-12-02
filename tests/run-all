@@ -123,6 +123,7 @@ RUN_STDLIB=(
   github_shared_transport.py
   github_cli_metadata.py
   large_refactor_env.py
+  self_tested_stacked.py
   github_throughput.py
   github_state.py
   github_state_retention.py

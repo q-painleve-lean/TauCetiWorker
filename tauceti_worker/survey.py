@@ -298,7 +298,10 @@ class PRInfo:
         # neither success nor failed — and simply waits for the trusted build to post.
         from tauceti_tools.self_tested import accepted
 
-        local = d.get("baseRefName", "main") == "main" and accepted(
+        # Downstream: a stacked PR (base = its predecessor's branch) may carry `self-tested` too, so
+        # its review does not wait for PR CI. Admission stays main-only in the queue, which applies
+        # its own self-tested rule, so this widens review scheduling only.
+        local = accepted(
             d.get("labels"),
             member=True,
             branch=d.get("headRefName", ""),
