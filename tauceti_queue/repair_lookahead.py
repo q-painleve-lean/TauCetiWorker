@@ -8,10 +8,11 @@ not depend on the prefix.
 
 When the replay first conflicts, the worker starts a ``Lookahead``: up to ``lookahead_helpers``
 helpers (``TAUCETI_QUEUE_LOOKAHEAD_HELPERS``, default 16, half that for background work such as an open
-batch's rebase onto ``main``, so the head's task comes first), each resolving a later member's commit on ``onto`` alone, in a worktree of its own and a child
+batch's rebase onto ``main``, so the head's task comes first, and at most what the Lean job budget
+allows, below), each resolving a later member's commit on ``onto`` alone, in a worktree of its own and a child
 process (``python -m tauceti_queue.repair_lookahead run <job>``, as ``repair_parallel``'s group agents
 run, since the agent path keeps per-process state). A helper runs ``repair_task.resolve_one``, the
-serial path's own code for one conflict: the numproj pre-pass, then the agent with its attempts and
+serial path's own code for one conflict: the additive and numproj pre-passes, then the agent with its attempts and
 explanation follow-up. An acceptable resolution is recorded under the batch's stored resolutions
 (``repair_task.store_resolution``) keyed by ``onto``'s tree, so a rerun of the task, or a later task
 of the batch whose prefix has the same inputs, also finds it.
@@ -30,7 +31,10 @@ the replay); one that does not merge or is not acceptable is resolved by the ser
 The submitted chain goes through the queue's checks and staging as any other.
 
 Builds: each helper's worktree has its own build lock, so the helpers' scoped builds run concurrently
-(about half of an agent's time is its builds). An agent's scoped build is small: on batch 457 a repair
+(about half of an agent's time is its builds). Together with the serial path's build they stay within
+the task's Lean job budget (``TAUCETI_REPAIR_LEAN_JOB_BUDGET``, default 24; decisions 219 and 231): the serial
+build keeps the per-build cap (``TAUCETI_REPAIR_LEAN_JOBS``, default 16) and ``plan`` gives the helpers
+the rest, which bounds both their number and each one's cap (by default 8 helpers at 1 job each). An agent's scoped build is small: on batch 457 a repair
 unit running three agents peaked at about 4 GB of anonymous memory, against 55 to 64 GiB for the
 worker's whole-library verification build, and the worker refuses an agent's whole-library build.
 The repair slice's shared memory ceiling is the backstop for the rare large ``--dependents`` build.
@@ -53,7 +57,7 @@ import threading
 from pathlib import Path
 
 from tauceti_queue import chain as chain_tool
-from tauceti_queue import repair, repair_audit, repair_parallel, repair_sandbox, repair_tools
+from tauceti_queue import repair, repair_audit, repair_lean_budget, repair_parallel, repair_sandbox, repair_tools
 from tauceti_queue.repair import git
 
 DEPENDENCY_FILES = ("lean-toolchain", "lake-manifest.json")
@@ -81,21 +85,67 @@ def changes_dependencies(clone: Path, task) -> bool:
     return bool(git(clone, "log", "--format=%H", f"{task.base}..{task.tip}", "--", *DEPENDENCY_FILES).strip())
 
 
-def helper_count(cfg, task) -> int:
-    """The task's helpers: ``cfg.lookahead_helpers`` for the head's task, half that (at least one) for
-    background work, which leaves the head's task the larger share of agents."""
+def configured_helpers(cfg, task) -> int:
+    """``cfg.lookahead_helpers`` for the head's task, half that (at least one) for background work,
+    which leaves the head's task the larger share of agents."""
     from tauceti_queue import repair_task
 
     helpers = int(cfg.lookahead_helpers)
     return max(1, helpers // 2 if repair_task.background_task(task) else helpers)
 
 
+def plan(cfg, task, env: dict | None = None) -> tuple[int, int | None]:
+    """The task's helpers and each helper build's Lean job cap (None: uncapped), within the task's Lean
+    job budget (``repair_sandbox.lean_job_budget``). The serial path's build keeps the per-build cap
+    and runs beside the helpers' builds, so the helpers share what the budget leaves: at most that many
+    helpers (``configured_helpers`` at most), each capped at the per-build cap or an equal share of
+    the rest, whichever is smaller. With the defaults (16 helpers, 16 jobs a build, a budget of 24) that
+    is 8 helpers at 1 job each. A budget no larger than the per-build cap still leaves one helper at
+    one job. Without a per-build cap or without a budget the configured helpers run at the per-build
+    cap, as before."""
+    from tauceti_queue import repair_sandbox
+
+    helpers = configured_helpers(cfg, task)
+    per_build = repair_sandbox.lean_jobs(env)
+    budget = repair_sandbox.lean_job_budget(env)
+    if per_build is None or budget is None:
+        return helpers, per_build
+
+    def split(per_build: int, budget: int) -> tuple[int, int]:
+        share = max(1, budget - per_build)
+        count = min(helpers, share)
+        return count, max(1, min(per_build, share // count))
+
+    # Within the host-wide budget (``repair_lean_budget``): while another worker's critical prepare
+    # builds wider this task's serial build is narrowed and its budget shrinks in proportion, and the
+    # helpers' jobs are reserved with the serial grant in one allocation.
+    return repair_lean_budget.plan_lookahead(per_build, budget, split)
+
+
+def helper_count(cfg, task, env: dict | None = None) -> int:
+    """The task's helpers (``plan``)."""
+    return plan(cfg, task, env)[0]
+
+
 class Lookahead:
     """The helpers of one rebase task; see the module docstring. ``after`` is the first conflicting
     commit, which the serial replay resolves itself."""
 
-    def __init__(self, cfg, task, worktree: Path, logdir: Path, cancel: threading.Event, env_lake, artifacts, *, after):
+    def __init__(
+        self,
+        cfg,
+        task,
+        worktree: Path,
+        logdir: Path,
+        cancel: threading.Event,
+        env_lake,
+        artifacts,
+        *,
+        after,
+        skip: frozenset[str] = frozenset(),
+    ):
         self.cfg, self.task, self.worktree, self.logdir = cfg, task, worktree, logdir
+        self.skip = skip  # commits the serial path reuses a resolution for (`repair_task.seed_pre_rebased`)
         self.env_lake, self.artifacts = env_lake, artifacts
         self.task_cancel = cancel
         self.stop = threading.Event()
@@ -110,9 +160,16 @@ class Lookahead:
         from tauceti_queue import repair_task
 
         self.providers, _skipped = repair_task.select_providers(cfg)
-        self.pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=helper_count(cfg, task), thread_name_prefix="lookahead"
-        )
+        helpers, jobs = plan(cfg, task, self.environment)
+        # Each helper's agent and its builds take this cap (``repair.agent_environment``), and so do the
+        # builds the helper runs itself with ``env_lake`` (the numproj pre-pass, ``repair_numproj``).
+        self.helper_env_lake = env_lake
+        if jobs is not None:
+            self.environment[repair_sandbox.LEAN_JOBS_VARIABLE] = str(jobs)
+            if env_lake is not None:
+                self.helper_env_lake = {**env_lake, repair_sandbox.LEAN_JOBS_VARIABLE: str(jobs)}
+        log(f"lookahead: {helpers} helper(s), {jobs or 'uncapped'} Lean job(s) per helper build")
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=helpers, thread_name_prefix="lookahead")
         if not cfg.seed_packages:
             self._cache_packages()
         self.feeder = threading.Thread(target=self._feed, args=(after,), name="lookahead-feeder", daemon=True)
@@ -134,13 +191,15 @@ class Lookahead:
             parent = commit.parents[0]
             if commit.source_pr and chain_tool.landed_commit(landed, commit.source_pr):
                 continue
-            if commit.tree == chain_tool.tree_of(clone, parent):
+            if commit.tree == chain_tool.tree_of(clone, parent) or commit.sha in self.skip:
                 continue
             merged = chain_tool.merge_trees(clone, task.onto, commit.sha, merge_base=parent)
             if merged.clean or not changed.intersection(merged.conflict_paths):
                 continue
             if repair_task.applicable_resolution(clone, task.batch_id, commit.sha, task.onto):
                 continue  # resolved already from the same inputs, by an earlier run or task of the batch
+            if next(repair_task.transferable_resolutions(clone, task.batch_id, commit.sha, task.onto), None):
+                continue  # resolved by an earlier task of the batch in a way that carries over (ref-563)
             yield commit
 
     def _cache_packages(self) -> None:
@@ -208,11 +267,17 @@ class Lookahead:
         elif packages.is_dir() or packages.is_symlink():
             repair.link_shared_packages(path, packages.resolve())
         if self.cfg.worker_audits:
+            from tauceti_queue import repair_task
+
             repair_audit.write_settings(
                 path,
                 base=self.task.validation_base,
                 tools_root=self.cfg.root / repair_audit.TOOLS_DIR,
                 lake=tuple(self.cfg.lake),
+                policy_commit=self.task.extra.get("policy_commit"),
+                priority=repair_task.heavy_check_priority(self.task),
+                full=repair_task.whole_library_checks(self.task),
+                critical=repair_task.pre_rebased(self.task) is not None,
             )
         return path
 
@@ -259,7 +324,7 @@ class Lookahead:
             "logdir": str(logdir),
             "state_dir": str(directory),
             "result": str(result_path),
-            "env_lake": self.env_lake,
+            "env_lake": self.helper_env_lake,
             "artifacts": self.artifacts,
             "providers": list(providers),
         }

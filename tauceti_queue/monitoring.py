@@ -45,6 +45,41 @@ MAX_CONDITIONS = 100
 # The live projection's encoded size target, inside the receiver's 15 MB snapshot budget.
 PROJECTION_BUDGET = 12_000_000
 DETAIL = ("members", "attempts", "tasks", "events")
+# An open task's claim history (docs/queue/monitoring.md, "Open task attempts"): its newest releases
+# shown, the open tasks summarized, and the release reasons published by name. A release reason is
+# the worker's or controller's code; any other text (the release API takes a string) is "other".
+RECENT_RELEASES = 5
+HISTORY_TASKS = 100
+RELEASE_REASONS = frozenset(
+    {
+        # The repair worker's (tauceti_queue/repair_task.py, RELEASE_REASONS) and its default.
+        "artifacts_unavailable",
+        "inference_unavailable",
+        "agent_launch_failed",
+        "agent_failed",
+        "push_failed",
+        "submission_unavailable",
+        "worker-stopped",
+        "prepared_clean",
+        "released",
+        # The controller's own (tauceti_queue/controller.py).
+        "submitted",
+        "superseded",
+        "expired",
+        "restart",
+        "policy-changed",
+        "repair-checkpoint",
+        "source-failure-refresh",
+        "batch-moved",
+        "conflict",
+        "rebased",
+        "clean",
+        "error",
+        "landed",
+    }
+)
+# A release that delivered work rather than giving up on it.
+DELIVERED = frozenset({"submitted", "repair-checkpoint"})
 
 
 def iso(value):
@@ -453,6 +488,70 @@ class TaskObservations:
         return result
 
 
+def claim_history(rows, tasks):
+    """Each open task's claims, submissions and newest releases, for telling a working repair from a
+    looping one. Indexed read-only queries per snapshot over the open tasks: one for their newest
+    submission (`submissions_task`), then per task, on `claims_batch` (batch, release time), the count
+    of releases since that submission (or the task's opening) and the ids of the newest
+    RECENT_RELEASES, whose rows alone are then read. No query sorts or returns a whole release
+    history or an arbitrary release reason: a reason outside RELEASE_REASONS becomes "other" inside
+    SQLite. Claim tokens, workers' release errors and submission reasons stay private."""
+    open_tasks = [t for t in tasks if t["state"] == "open"][:HISTORY_TASKS]
+    if not open_tasks:
+        return {}
+    ids = [t["id"] for t in open_tasks]
+    marks = ",".join("?" * len(ids))
+    submitted = {
+        r["task_id"]: r["at"]
+        for r in rows(
+            f"SELECT task_id,MAX(created_at) at FROM submissions WHERE task_id IN ({marks}) GROUP BY task_id", ids
+        )
+    }
+    reasons = sorted(RELEASE_REASONS)
+    delivered = sorted(DELIVERED)
+    result = {}
+    for task in open_tasks:
+        last = submitted.get(task["id"])
+        since = last if last is not None else task["created_at"]
+        [counted] = rows(
+            "SELECT COUNT(*) n FROM claims WHERE batch_id=? AND released_at>? AND task_id=? "
+            f"AND COALESCE(release_reason,'') NOT IN ({','.join('?' * len(delivered))})",
+            (task["batch_id"], since, task["id"], *delivered),
+        )
+        newest = [
+            r["id"]
+            for r in rows(
+                "SELECT id FROM claims WHERE batch_id=? AND released_at IS NOT NULL AND task_id=? "
+                "ORDER BY released_at DESC,id DESC LIMIT ?",
+                (task["batch_id"], task["id"], RECENT_RELEASES),
+            )
+        ]
+        recent = (
+            rows(
+                "SELECT created_at,released_at,CASE WHEN release_reason IN ("
+                + ",".join("?" * len(reasons))
+                + f") THEN release_reason ELSE 'other' END reason FROM claims WHERE id IN ({','.join('?' * len(newest))}) "
+                "ORDER BY released_at DESC,id DESC",
+                (*reasons, *newest),
+            )
+            if newest
+            else []
+        )
+        result[task["id"]] = {
+            "claims": task["claims"],
+            "submissions": task["submissions"],
+            "last_submission_at": iso(last),
+            # Releases since the newest submission (or the task's opening) that delivered nothing:
+            # a looping repair's count.
+            "releases_since_submission": int(counted["n"] or 0),
+            "recent_releases": [
+                {"reason": r["reason"], "claimed_at": iso(r["created_at"]), "released_at": iso(r["released_at"])}
+                for r in recent
+            ],
+        }
+    return result
+
+
 def project(
     database,
     *,
@@ -571,15 +670,19 @@ def project(
         )
         task_columns = {r["name"] for r in rows("PRAGMA table_info(tasks)")}
         task_binding_column = "task_binding" if "task_binding" in task_columns else "'{}' AS task_binding"
+        counters = ",".join(c if c in task_columns else f"NULL AS {c}" for c in ("claims", "submissions"))
         tasks = rows(
             "SELECT id,kind,batch_id,batch_version,state,created_at,resolved_at,resolution,"
-            "ci_attempt_id," + task_binding_column + " FROM tasks ORDER BY id DESC LIMIT ?",
+            "ci_attempt_id," + counters + "," + task_binding_column + " FROM tasks ORDER BY id DESC LIMIT ?",
             (LIMIT + 1,),
         )
         claims = rows(
             "SELECT batch_id,task_id,operation,worker,created_at,expires_at,token FROM claims "
             "WHERE released_at IS NULL ORDER BY id DESC LIMIT 1001"
         )
+        # Only tasks on a published batch, so the cap is spent on tasks the snapshot carries.
+        published = {b["id"] for b in batches}
+        history = claim_history(rows, [t for t in tasks[:LIMIT] if t["batch_id"] in published])
         events = rows("SELECT id,at,kind,batch_id FROM journal ORDER BY id DESC LIMIT 3001")
         observed_repositories = {
             r["repository"]
@@ -861,6 +964,9 @@ def project(
                 "prepare_open_batches",
                 "pre_rebase_enabled",
                 "prepare_pre_rebased",
+                "parallel_check_enabled",
+                "early_staging_enabled",
+                "attested_landing_enabled",
             )
             and (type(v) is bool or numeric(v) is not None)
         },
@@ -893,6 +999,7 @@ def project(
                 "resolved_at": iso(r["resolved_at"]),
                 "progress": task_progress.get(r["id"], {"coverage": "unavailable", "observed_at": None}),
                 **task_binding_fields(r),
+                **({"claim_history": history[r["id"]]} if r["id"] in history else {}),
             }
             for r in tasks
             if r["batch_id"] in batch_map
@@ -1058,7 +1165,19 @@ def main(argv=None):
     with ExitStack() as stack:
         identity = stack.enter_context(PublisherIdentity(args.state_file)) if args.state_file else None
         publisher = SnapshotPublisher(identity) if identity else None
-        return run(args, stop, facts, opener, publisher)
+        publication_health = None
+        if publisher is not None:
+            from .escalation import progress_notifier_from_environment
+
+            try:
+                notifier = progress_notifier_from_environment()
+            except (OSError, ValueError) as error:
+                print(f"queue monitoring: publication alerts go to the journal only ({error})", file=sys.stderr)
+                notifier = None
+            publication_health = PublicationHealth(
+                args.state_file.with_name(args.state_file.stem + "-health.json"), notifier
+            )
+        return run(args, stop, facts, opener, publisher, publication_health)
 
 
 def read_status(url, *, timeout=3):
@@ -1080,7 +1199,141 @@ def read_status(url, *, timeout=3):
         return {}
 
 
-def run(args, stop, facts, opener, publisher):
+# Publication without a committed snapshot for this long is an incident (decision log, 29 Nov 2026:
+# the receiver rejected every snapshot for 42 hours and nobody was told).
+PUBLICATION_ALERT_SECONDS = 30 * 60
+
+
+class PublicationHealth:
+    """The publisher's own record of its uploads, and one alert per publication outage.
+
+    `path` keeps the last committed snapshot's time and the current streak of failed iterations
+    (its start, length and last error), so a restart or a crash loop does not reset it. When no
+    snapshot has committed for `threshold` seconds (counted from the last commit, or from the
+    streak's start when none is recorded) an incident opens and one alert is sent through `notifier`
+    (the queue's progress-alert Zulip configuration, `TAUCETI_QUEUE_PROGRESS_ALERT_ZULIP_CONFIG`);
+    the next commit sends one recovery message. Without a notifier both go only to the journal.
+
+    Messages are queued in the record before they are sent and leave it only once delivered, so a
+    lost response is reconciled by its marker rather than repeated, and an undelivered recovery
+    never blocks the next incident's alert. Delivery is retried at most every `retry` seconds, so a
+    Zulip outage cannot slow publication down to its request timeouts.
+    """
+
+    def __init__(self, path, notifier, *, threshold=PUBLICATION_ALERT_SECONDS, retry=300, clock=time.time):
+        self.path = Path(path)
+        self.notifier = notifier
+        self.threshold = threshold
+        self.retry = retry
+        self.clock = clock
+        self.next_delivery = 0
+        self.state = self._load()
+
+    def _load(self):
+        try:
+            state = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+        number = (int, float)
+        valid = (
+            isinstance(state, dict)
+            and all(isinstance(state.get(k, 0), number) for k in ("last_commit_at", "failing_since", "incident"))
+            and type(state.get("failures", 0)) is int
+            and isinstance(state.get("last_error", ""), (str, type(None)))
+            and isinstance(state.get("outbox", []), list)
+            and all(
+                isinstance(m, dict) and isinstance(m.get("marker"), str) and isinstance(m.get("content"), str)
+                for m in state.get("outbox", [])
+            )
+        )
+        return state if valid else {}
+
+    def _save(self):
+        # The record is advisory: losing a write must never stop publication.
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        try:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encode(self.state))
+            os.replace(temporary, self.path)
+        except OSError as error:
+            print(f"queue monitoring: publication record not saved ({type(error).__name__})", file=sys.stderr)
+
+    def _queue(self, kind, incident, content):
+        marker = f"tauceti-queue-publication-{kind}-{int(incident)}"
+        content += f"\n\nAlert ID: {marker}"
+        print("queue monitoring: " + content.replace("\n", " "), file=sys.stderr, flush=True)
+        if self.notifier is not None:
+            self.state.setdefault("outbox", []).append({"marker": marker, "content": content})
+            self.next_delivery = 0
+
+    def _deliver(self, now):
+        outbox = self.state.get("outbox", [])
+        if not outbox or now < self.next_delivery:
+            return
+        try:
+            while outbox:
+                self.notifier.send(outbox[0]["marker"], outbox[0]["content"], reconcile=True)
+                outbox.pop(0)
+        except Exception as error:  # noqa: BLE001 - a notifier fault must never stop publication
+            self.next_delivery = now + self.retry
+            print(f"queue monitoring: alert delivery failed ({type(error).__name__}); retrying", file=sys.stderr)
+        if not outbox:
+            self.state.pop("outbox", None)
+
+    def record(self, succeeded, detail=None):
+        """Account for one iteration; returns the record (for tests)."""
+        now, state = self.clock(), self.state
+        if succeeded:
+            incident = state.pop("incident", None)
+            if incident is not None:
+                self._queue(
+                    "recovered",
+                    incident,
+                    "**Tau Ceti merge queue: public queue publication recovered**\n\n"
+                    f"A snapshot committed again after {round((now - incident) / 60)} min without one.",
+                )
+            for key in ("failing_since", "failures", "last_error"):
+                state.pop(key, None)
+            state["last_commit_at"] = now
+        else:
+            state.setdefault("failing_since", now)
+            state["failures"] = state.get("failures", 0) + 1
+            state["last_error"] = detail
+            last = state.get("last_commit_at")
+            since = state["failing_since"] if last is None else last
+            if "incident" not in state and now - since >= self.threshold:
+                state["incident"] = since
+                text = (
+                    "**Tau Ceti merge queue: public queue publication is failing**\n\n"
+                    f"No snapshot has committed for {round((now - since) / 60)} min "
+                    f"({state['failures']} failed attempts in a row; last error: {detail}). "
+                    + (
+                        f"The last commit was at {datetime.fromtimestamp(last, UTC):%Y-%m-%d %H:%M} UTC. "
+                        if last
+                        else ""
+                    )
+                    + "The public queue page is stale until this is fixed. "
+                    "On the queue host: `journalctl --user -u tauceti-queue-monitoring`."
+                )
+                self._queue("failing", since, text)
+        self._save()
+        self._deliver(now)
+        self._save()
+        return state
+
+
+def record_publication(health, succeeded, detail=None):
+    """Account for one iteration in the advisory publication record; never fails publication."""
+    if health is None:
+        return
+    try:
+        health.record(succeeded, detail)
+    except Exception as error:  # noqa: BLE001 - the record is advisory
+        print(f"queue monitoring: publication record failed ({type(error).__name__})", file=sys.stderr)
+
+
+def run(args, stop, facts, opener, publisher, health=None):
     task_observations = TaskObservations()
     retry_seconds = args.interval
     while not stop.is_set():
@@ -1158,8 +1411,12 @@ def run(args, stop, facts, opener, publisher):
                 if isinstance(error, PublicationRejected) and 400 <= error.status < 500 and error.status != 429
                 else min(60, retry_seconds * 2),
             )
+            record_publication(health, False, detail)
             if not args.follow:
                 return 1
+        else:
+            if args.publish_url:
+                record_publication(health, True)
         # Successful upload time is part of the sampling interval. Slow work
         # may overrun freely; yield before another sample instead of catching up
         # in a hot loop. Failures retain their full post-request retry backoff.

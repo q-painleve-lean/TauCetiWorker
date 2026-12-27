@@ -8,6 +8,9 @@ beat a longer peripheral one, keeps the balance and must stay. Default workers r
 both variants are checked.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import sys
 import unittest
 from pathlib import Path

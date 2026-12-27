@@ -15,6 +15,8 @@ import json
 import re
 from dataclasses import dataclass
 
+from tauceti_tools.roadmap_labels import area_label
+
 from .config import Die, log, one_line, roadmap_extra_identities, roadmap_subareas
 from .constants import ROADMAP
 from .github import GitHub, GitHubError, me
@@ -26,6 +28,11 @@ ADMINISTRATIVE_HOLD_LABEL = "administrative-hold"
 # The area is matched client-side (in_area), so every open intention must be listed, not gh's 200.
 INTENTION_LIMIT = 1000
 _FIELDS = ["number", "url", "title", "body", "assignees", "labels"]
+# The board is read from GitHub directly (github-state does not mirror TauCetiRoadmap) and shared by
+# every worker on a host for this long, so a new hold or claim reaches a host's rounds within 10
+# minutes. This bounds the board's cost to about two GraphQL pages per label set per host per
+# 10 minutes.
+INTENTION_CACHE_SECONDS = 600
 
 
 @dataclass
@@ -95,12 +102,13 @@ def area_text(issue: dict) -> str:
 
 def in_area(issue: dict, names: set[str]) -> bool:
     """Whether `issue` belongs to the area whose directory names (the area and its sub-roadmaps) are
-    `names`: a `roadmap/<name>` label, or one of `names` as a word of area_text.
+    `names`: a `roadmap/<name>` label (shortened for a long name, as the labeller does), or one of
+    `names` as a word of area_text.
 
     Labels alone do not suffice: the issue form cannot turn its area dropdown into a label, and
     `gh issue list --label` on a label nobody applied returns no issues rather than an error."""
     labels = _label_names(issue)
-    if any(f"roadmap/{n.lower()}" in labels for n in names):
+    if any(area_label(n).lower() in labels for n in names):
         return True
     return not names.isdisjoint(_WORD_RE.findall(area_text(issue)))
 
@@ -174,7 +182,9 @@ def avoid_list(gh: GitHub, area: str | None, respect: bool) -> str:
     want_claims = bool(area) and respect
     labels = ["intention"] if want_claims else ["intention", ADMINISTRATIVE_HOLD_LABEL]
     try:
-        issues = gh.issue_list(ROADMAP, labels=labels, fields=_FIELDS, limit=INTENTION_LIMIT)
+        issues = gh.issue_list(
+            ROADMAP, labels=labels, fields=_FIELDS, limit=INTENTION_LIMIT, ttl=INTENTION_CACHE_SECONDS
+        )
     except GitHubError as e:
         raise Die(f"roadmap: cannot read administrative holds on {ROADMAP} ({one_line(str(e))}); not authoring") from e
     if area:

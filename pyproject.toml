@@ -8,13 +8,19 @@ version = "0.1.0"
 description = "Autonomous worker for the TauCetiProject/TauCeti Lean library"
 requires-python = ">=3.11"
 dependencies = [
-    "tauceti-review @ git+https://github.com/TauCetiProject/TauCetiReview@9f6561e2c2b86813b779de548cc49b6434fd8e58",
-    "tauceti-tools @ git+https://github.com/q-painleve-lean/TauCetiTools@downstream",
+    "tauceti-review @ git+https://github.com/TauCetiProject/TauCetiReview@692f602ea622a137a6371c6aa6e392e020343503",
+    "tauceti-tools @ git+https://github.com/q-painleve-lean/TauCetiTools@e3bf7df46a85dbf5edd830a5f4f2d3e3d5a29298",
     "rich>=13",
     "textual>=8,<9",
     "psutil>=7; sys_platform == 'darwin'",
     "cryptography>=42",
+    "anthropic>=2.12,<3",
 ]
+
+# The worker, its CI and QPainleve workflows use the same downstream Tools revision.
+# The CI pin check also covers the source launcher and uv's transitive dependency override.
+[tool.tauceti-ci]
+tools-rev = "e3bf7df46a85dbf5edd830a5f4f2d3e3d5a29298"
 
 [project.scripts]
 tauceti = "tauceti_worker.cli:cli_main"
@@ -39,7 +45,7 @@ packages = ["tauceti_worker", "tauceti_queue"]
 target-version = "py311"
 line-length = 120
 # `tauceti` is the program but has no .py extension, so ruff won't pick it up by default.
-extend-include = ["tauceti", "scripts/tauceti-local-axioms", "scripts/tauceti-local-lint", "scripts/tauceti-local-checks", "scripts/tauceti-lean"]
+extend-include = ["tauceti", "scripts/tauceti-local-axioms", "scripts/tauceti-local-lint", "scripts/tauceti-local-checks", "scripts/tauceti-lean", "scripts/roadmap-report-check"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
@@ -61,4 +67,4 @@ ignore = ["E501", "UP031"]
 [tool.uv]
 # QPainleve downstream: tauceti-review also requires upstream Tools; resolve every requirement
 # to the q-painleve-lean fork (see DOWNSTREAM.md).
-override-dependencies = ["tauceti-tools @ git+https://github.com/q-painleve-lean/TauCetiTools@downstream"]
+override-dependencies = ["tauceti-tools @ git+https://github.com/q-painleve-lean/TauCetiTools@e3bf7df46a85dbf5edd830a5f4f2d3e3d5a29298"]

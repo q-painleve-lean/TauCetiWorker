@@ -32,7 +32,7 @@ from typing import NoReturn
 
 from . import worker_scopes
 from .config import positive_integer, security_audit_problem, validate_extra_roadmap_prompt
-from .constants import AGENTS, ALLOWED_TASKS, DRAIN_SIGNAL, EXPLICIT_TASKS, MAX_OPEN_PRS
+from .constants import AGENTS, ALLOWED_TASKS, DRAIN_SIGNAL, EX_HALTED, EXPLICIT_TASKS, MAX_OPEN_PRS
 from .github import unselected_github_env, validate_github_account
 from .paths import HERE, ensure_ssl_cert_file, entry_cmd, fleet_dir, self_argv, self_env
 from .quota import PACE_PROVIDERS, effective_pace_specs, pace_env, parse_pace_curve
@@ -53,6 +53,8 @@ _WORKER_KEYS = {
     "github",
     "forgejo",
     "new_pr_forge",
+    "prefer_forge",
+    "review_first",
     "enabled",
     "agent",
     "only",
@@ -61,9 +63,14 @@ _WORKER_KEYS = {
     "auto_refresh",
     "roadmap_only",
     "roadmap_skip",
+    "all_roadmaps",
     "roadmap_targets",
+    "roadmap_targets_fallback",
+    "goal",
+    "goal_only",
     "roadmap_extra_identities",
     "respect_claims",
+    "reactions",
     "extra_roadmap_prompt",
     "self_tested",
     "full_quality",
@@ -73,6 +80,7 @@ _WORKER_KEYS = {
     "pace",
     "pace_claude",
     "pace_codex",
+    "pace_agy",
     "stream",
     "isolate_home",
     "restart",
@@ -172,6 +180,11 @@ def rotate_log(path: Path, limit: int = MANAGER_LOG_BYTES) -> None:
         pass  # a missing or unmovable log never prevents running the manager
 
 
+# Per-host policy files kept in the workers state directory beside each `<worker id>.json`
+# status file: `retention.LAKE_STORE_POLICY` and `round_storage.policy_path()`.
+HOST_POLICY_IDS = frozenset({"lake-store", "round-storage"})
+
+
 def workers_state_dir() -> Path:
     override = os.environ.get("TAUCETI_WORKERS_STATE_DIR")
     if override:
@@ -236,6 +249,21 @@ def _roadmap_targets(value, where: str) -> str | None:
     if path is not None and not Path(path).is_absolute():
         raise WorkersError(f"{where} must be an absolute path")
     return path
+
+
+def _goal(value, where: str) -> str | None:
+    """A goal name, "" for an explicit none, or None when unset: a worker launched with either of the
+    first two overrides the TAUCETI_GOAL and TAUCETI_GOAL_ONLY its manager inherited."""
+    name = _string(value, where, optional=True)
+    if name is None or not name.strip():
+        return None if name is None else ""
+    from .config import Die
+    from .targets import check_goal_name
+
+    try:
+        return check_goal_name(name.strip())
+    except Die as error:
+        raise WorkersError(f"{where}: {error}") from None
 
 
 def _extra_roadmap_prompt(value, where: str) -> str | None:
@@ -330,6 +358,8 @@ class WorkerSpec:
     github: bool = True
     forgejo: bool = False
     new_pr_forge: str | None = None
+    prefer_forge: str | None = None  # offer this forge's PR work before the other's (multi_source)
+    review_first: bool = False  # offer re-reviews and first reviews before other PR work (multi_source)
     enabled: bool = True
     agent: str = "auto"
     only: tuple[str, ...] = ()
@@ -341,9 +371,15 @@ class WorkerSpec:
     anthropic_api_key_file: str | None = None
     roadmap_only: str | None = None
     roadmap_skip: tuple[str, ...] = ()
+    # None leaves TAUCETI_ALL_ROADMAPS as the runner inherits it; False and True override it.
+    all_roadmaps: bool | None = None
     roadmap_targets: str | None = None
+    roadmap_targets_fallback: bool = False
+    goal: str | None = None
+    goal_only: bool = False
     roadmap_extra_identities: tuple[str, ...] = ()
     respect_claims: bool = True
+    reactions: bool = True
     extra_roadmap_prompt: str | None = None
     self_tested: bool = False
     full_quality: bool = False
@@ -353,6 +389,7 @@ class WorkerSpec:
     pace: str | None = None
     pace_claude: str | None = None
     pace_codex: str | None = None
+    pace_agy: str | None = None
     stream: bool = False
     isolate_home: bool = False
     restart: str = "always"
@@ -371,6 +408,8 @@ class WorkerSpec:
         assert wid is not None
         if not wid or len(wid) > 40 or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in wid):
             raise WorkersError(f"workers[{index}].id must match [a-z0-9-]+ and be at most 40 characters")
+        if wid in HOST_POLICY_IDS:
+            raise WorkersError(f"workers[{index}].id {wid!r} is reserved: {wid}.json is a host policy file")
         enabled = _boolean(raw.get("enabled", True), f"workers[{index}].enabled")
         agent = _string(raw.get("agent", "auto"), f"workers[{index}].agent")
         if agent not in AGENTS:
@@ -405,6 +444,8 @@ class WorkerSpec:
             github=_boolean(raw.get("github", True), f"workers[{index}].github"),
             forgejo=_boolean(raw.get("forgejo", False), f"workers[{index}].forgejo"),
             new_pr_forge=_string(raw.get("new_pr_forge"), f"workers[{index}].new_pr_forge", optional=True),
+            prefer_forge=_string(raw.get("prefer_forge"), f"workers[{index}].prefer_forge", optional=True),
+            review_first=_boolean(raw.get("review_first", False), f"workers[{index}].review_first"),
             only=only,
             sandbox=sandbox,
             ignore_quota=_boolean(raw.get("ignore_quota", False), f"workers[{index}].ignore_quota"),
@@ -416,13 +457,22 @@ class WorkerSpec:
             ),
             roadmap_only=_string(raw.get("roadmap_only"), f"workers[{index}].roadmap_only", optional=True),
             roadmap_skip=_strings(raw.get("roadmap_skip", []), f"workers[{index}].roadmap_skip"),
+            all_roadmaps=None
+            if raw.get("all_roadmaps") is None
+            else _boolean(raw["all_roadmaps"], f"workers[{index}].all_roadmaps"),
             roadmap_targets=_roadmap_targets(raw.get("roadmap_targets"), f"workers[{index}].roadmap_targets"),
+            roadmap_targets_fallback=_boolean(
+                raw.get("roadmap_targets_fallback", False), f"workers[{index}].roadmap_targets_fallback"
+            ),
+            goal=_goal(raw.get("goal"), f"workers[{index}].goal"),
+            goal_only=_boolean(raw.get("goal_only", False), f"workers[{index}].goal_only"),
             roadmap_extra_identities=_strings(
                 raw.get("roadmap_extra_identities", []), f"workers[{index}].roadmap_extra_identities"
             ),
             self_tested=_boolean(raw.get("self_tested", False), f"workers[{index}].self_tested"),
             full_quality=_boolean(raw.get("full_quality", False), f"workers[{index}].full_quality"),
             respect_claims=_boolean(raw.get("respect_claims", True), f"workers[{index}].respect_claims"),
+            reactions=_boolean(raw.get("reactions", True), f"workers[{index}].reactions"),
             extra_roadmap_prompt=_extra_roadmap_prompt(
                 raw.get("extra_roadmap_prompt"), f"workers[{index}].extra_roadmap_prompt"
             ),
@@ -432,16 +482,18 @@ class WorkerSpec:
             pace=_pace(raw.get("pace"), f"workers[{index}].pace"),
             pace_claude=_pace(raw.get("pace_claude"), f"workers[{index}].pace_claude"),
             pace_codex=_pace(raw.get("pace_codex"), f"workers[{index}].pace_codex"),
+            pace_agy=_pace(raw.get("pace_agy"), f"workers[{index}].pace_agy"),
             stream=_boolean(raw.get("stream", False), f"workers[{index}].stream"),
             isolate_home=_boolean(raw.get("isolate_home", False), f"workers[{index}].isolate_home"),
             restart=restart,
             env=_env_pairs(raw.get("env", {}), f"workers[{index}].env"),
         )
         from .config import Die
-        from .worker_sources import resolve_selection
+        from .worker_sources import resolve_preference, resolve_selection
 
         try:
-            resolve_selection(spec.github, spec.forgejo, spec.new_pr_forge)
+            requested, _ = resolve_selection(spec.github, spec.forgejo, spec.new_pr_forge)
+            resolve_preference(requested, spec.prefer_forge)
         except Die as error:
             raise WorkersError(f"workers[{index}]: {error}") from None
         if spec.github_account is not None:
@@ -451,6 +503,10 @@ class WorkerSpec:
                 raise WorkersError(f"workers[{index}].github_account: {e}") from None
         if spec.source is not None and ("roadmap" not in spec.only or not spec.roadmap_only):
             raise WorkersError(f"workers[{index}].source requires only to include roadmap and a non-empty roadmap_only")
+        if spec.goal and spec.roadmap_targets is not None:
+            raise WorkersError(f"workers[{index}] goal and roadmap_targets are exclusive: a goal is a target list")
+        if spec.goal_only and not spec.goal:
+            raise WorkersError(f"workers[{index}].goal_only requires goal")
         if (spec.author_model or spec.author_effort) and spec.agent == "auto":
             raise WorkersError(f"workers[{index}] author_model/author_effort require an explicit agent")
         if spec.claude_billing not in ("subscription", "api"):
@@ -486,6 +542,10 @@ class WorkerSpec:
             value["forgejo"] = True
         if self.new_pr_forge is not None:
             value["new_pr_forge"] = self.new_pr_forge
+        if self.prefer_forge is not None:
+            value["prefer_forge"] = self.prefer_forge
+        if self.review_first:
+            value["review_first"] = True
         if self.max_open_prs != MAX_OPEN_PRS:
             value["max_open_prs"] = self.max_open_prs
         if self.agent != "auto":
@@ -508,14 +568,22 @@ class WorkerSpec:
             value["roadmap_only"] = self.roadmap_only
         if self.roadmap_skip:
             value["roadmap_skip"] = list(self.roadmap_skip)
+        if self.roadmap_targets_fallback:
+            value["roadmap_targets_fallback"] = True
+        if self.all_roadmaps is not None:
+            value["all_roadmaps"] = self.all_roadmaps
         if self.roadmap_extra_identities:
             value["roadmap_extra_identities"] = list(self.roadmap_extra_identities)
+        if self.goal_only:
+            value["goal_only"] = True
         if self.self_tested:
             value["self_tested"] = True
         if self.full_quality:
             value["full_quality"] = True
         if not self.respect_claims:
             value["respect_claims"] = False
+        if not self.reactions:
+            value["reactions"] = False
         for name in (
             "github_account",
             "conf",
@@ -524,11 +592,13 @@ class WorkerSpec:
             "extra_roadmap_prompt",
             "source",
             "roadmap_targets",
+            "goal",
             "author_model",
             "author_effort",
             "pace",
             "pace_claude",
             "pace_codex",
+            "pace_agy",
         ):
             item = getattr(self, name)
             if item is not None:
@@ -555,6 +625,10 @@ class WorkerSpec:
             argv += ["--github" if self.github else "--no-github", "--forgejo" if self.forgejo else "--no-forgejo"]
         if self.new_pr_forge is not None:
             argv += ["--new-pr-forge", self.new_pr_forge]
+        if self.prefer_forge is not None:
+            argv += ["--prefer-forge", self.prefer_forge]
+        if self.review_first:
+            argv += ["--review-first"]
         if self.conf:
             argv += ["--conf", self.conf]
         argv += ["--max-open-prs", str(self.max_open_prs)]
@@ -578,24 +652,34 @@ class WorkerSpec:
             argv += ["--roadmap-only", self.roadmap_only]
         if self.roadmap_skip:
             argv += ["--roadmap-skip", ",".join(self.roadmap_skip)]
+        if self.all_roadmaps is not None:
+            argv.append("--all-roadmaps" if self.all_roadmaps else "--no-all-roadmaps")
         if self.roadmap_extra_identities:
             argv += ["--roadmap-extra-identities", ",".join(self.roadmap_extra_identities)]
         if not self.respect_claims:
             argv.append("--ignore-claims")
+        if not self.reactions:
+            argv.append("--no-reactions")
         for field, flag in (
             (self.github_account, "--github-account"),
             (self.github_state_url, "--github-state-url"),
             (self.github_state_token_file, "--github-state-token-file"),
             (self.roadmap_targets, "--roadmap-targets"),
+            (self.goal, "--goal"),
             (self.source, "--source"),
             (self.author_model, "--author-model"),
             (self.author_effort, "--author-effort"),
             (self.pace, "--pace"),
             (self.pace_claude, "--pace-claude"),
             (self.pace_codex, "--pace-codex"),
+            (self.pace_agy, "--pace-agy"),
         ):
             if field is not None:
                 argv += [flag, field]
+        if self.roadmap_targets_fallback:
+            argv.append("--roadmap-targets-fallback")
+        if self.goal is not None:
+            argv.append("--goal-only" if self.goal_only else "--no-goal-only")
         if self.self_tested:
             argv.append("--self-tested")
         if self.full_quality:
@@ -704,6 +788,15 @@ def status_path(worker_id: str, state_dir: Path | None = None) -> Path:
     return (state_dir or workers_state_dir()) / f"{worker_id}.json"
 
 
+def status_ids(state_dir: Path | None = None) -> set[str]:
+    """Worker ids with a status file; the host policy files beside them are not workers."""
+    try:
+        paths = (state_dir or workers_state_dir()).glob("*.json")
+        return {path.stem for path in paths} - HOST_POLICY_IDS
+    except OSError:
+        return set()
+
+
 def runner_socket(worker_id: str, runtime_dir: Path | None = None) -> Path:
     return (runtime_dir or workers_runtime_dir()) / f"w-{worker_id}.sock"
 
@@ -767,10 +860,7 @@ def worker_snapshots(specs: list[WorkerSpec] | None = None, config: Path | None 
     wanted = {spec.id: spec for spec in specs}
     ids = set(wanted)
     state = workers_state_dir()
-    try:
-        ids.update(path.stem for path in state.glob("*.json"))
-    except OSError:
-        pass
+    ids.update(status_ids(state))
     snapshots: list[dict] = []
     for wid in sorted(ids):
         spec = wanted.get(wid)
@@ -870,6 +960,50 @@ def raise_oom_score(env=None, path=Path("/proc/self/oom_score_adj")) -> None:
         pass
 
 
+def worker_env(spec: WorkerSpec) -> dict[str, str]:
+    """The environment a managed worker runs in, before the manager's own reserved variables."""
+    # Per-worker configuration goes UNDER self_env, not over it: self_env derives PYTHONPATH
+    # and the CA bundle from what it is given, so a configured NIX_SSL_CERT_FILE takes part in
+    # that discovery while the PYTHONPATH the child needs to import itself is still prepended
+    # rather than replaced.
+    env = self_env(unselected_github_env({**unselected_github_env(), **dict(spec.env)}))
+    # A new managed worker starts a new configuration lifetime. Its round
+    # children inherit the snapshot created by that worker, not the manager's.
+    env.pop("TAUCETI_CONF_SNAPSHOT", None)
+    env.pop("TAUCETI_CONF_SOURCE", None)
+    if spec.conf:
+        env["TAUCETI_CONF"] = spec.conf
+    else:
+        from tauceti_tools.project import active
+
+        if active():
+            for key in active().qualified_environment():
+                env.pop(key, None)
+        env.pop("TAUCETI_CONF", None)
+    return env
+
+
+def clear_worker_halt(config: Path, wid: str) -> int:
+    """Clear the record this worker reported halting on, else run `work --clear-halt` as the worker."""
+    spec = next((spec for spec in load_worker_specs(config) if spec.id == wid), None)
+    if spec is None:
+        raise WorkersError(f"unknown worker: {wid}")
+    # The worker resolves its data root from the manager's launch environment, which this caller
+    # may not share; the path it published is the record that stopped it, when the runner that
+    # published it was launched from this configuration (state directories can be shared). It stays
+    # the destination once cleared: this caller's environment may resolve another worker's record.
+    status = runner_status(wid)
+    reported = status.get("halt_file")
+    if isinstance(reported, str) and status.get("workers_config") == str(Path(config).expanduser().resolve()):
+        path = Path(reported)
+        if path.is_absolute() and path.name == "halt.json" and path.parent.name == wid:
+            from .identity import clear_halt
+
+            return clear_halt(path)
+    argv = self_argv("work", "--worker-id", spec.id, *(["--conf", spec.conf] if spec.conf else []), "--clear-halt")
+    return subprocess.run(argv, cwd=HERE, env=worker_env(spec), check=False).returncode
+
+
 def cmd_managed_runner(args) -> int:
     raise_oom_score()
     spec = _decode_spec(args.spec)
@@ -905,25 +1039,9 @@ def cmd_managed_runner(args) -> int:
         old_term = signal.signal(signal.SIGTERM, stop)
         old_int = signal.signal(signal.SIGINT, stop)
         try:
-            # Per-worker configuration goes UNDER self_env, not over it: self_env derives PYTHONPATH
-            # and the CA bundle from what it is given, so a configured NIX_SSL_CERT_FILE takes part in
-            # that discovery while the PYTHONPATH the child needs to import itself is still prepended
-            # rather than replaced. The manager's own variables are assigned last and are reserved, so
-            # nothing here can shadow them.
-            env = self_env(unselected_github_env({**unselected_github_env(), **dict(spec.env)}))
-            # A new managed worker starts a new configuration lifetime. Its round
-            # children inherit the snapshot created by that worker, not the manager's.
-            env.pop("TAUCETI_CONF_SNAPSHOT", None)
-            env.pop("TAUCETI_CONF_SOURCE", None)
-            if spec.conf:
-                env["TAUCETI_CONF"] = spec.conf
-            else:
-                from tauceti_tools.project import active
-
-                if active():
-                    for key in active().qualified_environment():
-                        env.pop(key, None)
-                env.pop("TAUCETI_CONF", None)
+            # The manager's own variables are assigned last and are reserved, so nothing in the
+            # worker's configuration can shadow them.
+            env = worker_env(spec)
             env[STATUS_ENV] = str(state)
             env["TAUCETI_MANAGED"] = "1"
             # stderr is already the durable console log; suppress the second log() copy.
@@ -962,6 +1080,9 @@ def cmd_managed_runner(args) -> int:
                 restart_count=restart_count,
                 exit_code=None,
                 stopped_at=None,
+                halt_reason=None,
+                halt_file=None,
+                workers_config=getattr(args, "config", None),
                 **isolation,
             )
             test_command = os.environ.get("TAUCETI_MANAGER_TEST_COMMAND")
@@ -1027,7 +1148,7 @@ def cmd_managed_runner(args) -> int:
                     child.wait()
             rc = child.wait()
             stopping = stopping or draining
-            final = "stopped" if stopping else ("exited" if rc == 0 else "failed")
+            final = "stopped" if stopping else "exited" if rc == 0 else "halted" if rc == EX_HALTED else "failed"
             publisher.update(
                 timeout=1,
                 state=final,
@@ -1070,7 +1191,9 @@ def _drain_runner(worker_id: str, runtime_dir: Path | None = None) -> bool:
     return bool(response and response.get("ok"))
 
 
-def _launch_runner(spec: WorkerSpec, state_dir: Path, runtime_dir: Path) -> subprocess.Popen:
+def _launch_runner(
+    spec: WorkerSpec, state_dir: Path, runtime_dir: Path, config: Path | None = None
+) -> subprocess.Popen:
     return subprocess.Popen(
         self_argv(
             "_managed-run",
@@ -1080,6 +1203,7 @@ def _launch_runner(spec: WorkerSpec, state_dir: Path, runtime_dir: Path) -> subp
             state_dir,
             "--runtime-dir",
             runtime_dir,
+            *(("--config", Path(config).expanduser().resolve()) if config else ()),
         ),
         cwd=HERE,
         env=self_env(unselected_github_env()),
@@ -1127,6 +1251,7 @@ def _defer_read_policy_reload(spec: WorkerSpec, live: dict) -> bool:
         "github_state_token_file",
         "self_tested",
         "full_quality",
+        "all_roadmaps",
         "github",
         "forgejo",
         "new_pr_forge",
@@ -1140,7 +1265,14 @@ def _defer_read_policy_reload(spec: WorkerSpec, live: dict) -> bool:
 
 def _between_rounds(live: dict) -> bool:
     """Whether a worker is visibly sleeping between rounds, with no round child and none imminent."""
-    if live.get("state") not in ("idle", "backoff", "waiting-github", "waiting-budget", "waiting-quota"):
+    if live.get("state") not in (
+        "idle",
+        "backoff",
+        "waiting-github",
+        "waiting-auth",
+        "waiting-budget",
+        "waiting-quota",
+    ):
         return False
     if (live.get("next_action_at") or 0) - time.time() < 15:
         return False
@@ -1232,8 +1364,12 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     "error": last_error,
                     "self_tested": 1,
                     "source_selection": 1,
+                    "prefer_forge": 1,
+                    "review_first": 1,
                     "graceful_restart": 1,
                     "roadmap_targets": 1,
+                    "roadmap_targets_fallback": 1,
+                    "goal": 1,
                     "targets_inspect": 1,
                 }
             if action == "restart":
@@ -1311,10 +1447,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                             fingerprint = spec.fingerprint() if spec else "removed"
                             unreported_exit(wid, fingerprint)
                 known_ids = set(wanted)
-                try:
-                    known_ids.update(path.stem for path in state_dir.glob("*.json"))
-                except OSError:
-                    pass
+                known_ids.update(status_ids(state_dir))
                 scopes.cleanup_unknown(known_ids)
                 for wid in sorted(known_ids):
                     # Reconciliation can outlast the control client's deadline on
@@ -1395,6 +1528,14 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     if not forced and outcome and outcome[0] == spec.fingerprint():
                         if spec.restart == "never" or spec.restart == "on-failure" and outcome[1] == 0:
                             continue  # Parent-observed exits remain authoritative if reporting fails.
+                    # A halted worker waits for a person under every restart policy. Only an explicit
+                    # restart, a re-enable or a changed definition launches it again.
+                    if not forced and (
+                        outcome[1] == EX_HALTED
+                        if outcome and outcome[0] == spec.fingerprint()
+                        else prior.get("spec_hash") == spec.fingerprint() and prior.get("exit_code") == EX_HALTED
+                    ):
+                        continue
                     if (
                         not forced
                         and not (outcome and outcome[0] == spec.fingerprint())
@@ -1427,7 +1568,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     ):
                         continue
                     try:
-                        children[wid] = _launch_runner(spec, state_dir, runtime_dir)
+                        children[wid] = _launch_runner(spec, state_dir, runtime_dir, config)
                     except OSError as exc:
                         print(f"tauceti workers: cannot launch {wid}: {exc}", file=sys.stderr)
                         unreported_exit(wid, spec.fingerprint())
@@ -1441,13 +1582,34 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                 if ready:
                     _serve_one(server, handle)
             if stop_workers:
-                live_ids = [item["id"] for item in worker_snapshots(last_good or []) if item.get("alive")]
-                for wid in live_ids:
-                    _stop_runner(wid, runtime_dir)
+                # A wrapper this manager launched may not have taken its lock yet, so it does not
+                # count as alive; it is waited for until its process exits.
+                launched = {wid: process for wid, process in children.items() if process.poll() is None}
+                live_ids = sorted(
+                    {item["id"] for item in worker_snapshots(last_good or []) if item.get("alive")} | set(launched)
+                )
+
+                def running(wid: str) -> bool:
+                    process = launched.get(wid)
+                    if process is not None and process.poll() is None:
+                        return True
+                    return bool(runner_status(wid, state_dir, runtime_dir).get("alive"))
+
+                # A wrapper counts as alive once it holds its lock, but it binds its control socket
+                # only afterwards: a stop sent in between finds no socket and is lost. Repeat the
+                # stop until each wrapper acknowledges it (a repeat is harmless) or has exited.
+                unacknowledged = set(live_ids)
                 deadline = time.monotonic() + 25
-                while time.monotonic() < deadline and any(
-                    runner_status(wid, state_dir, runtime_dir).get("alive") for wid in live_ids
-                ):
+                while True:
+                    still_running = {wid for wid in live_ids if running(wid)}
+                    unacknowledged &= still_running
+                    unacknowledged = {
+                        wid
+                        for wid in unacknowledged
+                        if time.monotonic() >= deadline or not _stop_runner(wid, runtime_dir)
+                    }
+                    if not still_running or time.monotonic() >= deadline:
+                        break
                     time.sleep(0.1)
                 for wid in live_ids:
                     scopes.cleanup(wid, force=True)
@@ -1735,9 +1897,15 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
         pacing += f" · {label} curves: " + ", ".join(f"{provider} {curves[provider]}" for provider in PACE_PROVIDERS)
     lines.extend(_status_field("pacing", [pacing], width))
 
-    # Worth stating rather than leaving implicit: this worker rotates the operator's Claude credential.
-    if spec.get("auto_refresh"):
-        lines.extend(_status_field("credential", ["renews its own Claude access token (--auto-refresh)"], width))
+    # Worth stating rather than leaving implicit: this worker rotates the operator's credentials.
+    renews = []
+    if spec.get("auto_refresh") and agent in ("auto", "claude"):
+        renews.append("renews its own Claude access token (--auto-refresh)")
+    env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+    if env.get("TAUCETI_CODEX_AUTO_REFRESH") == "1" and agent in ("auto", "codex"):
+        renews.append("renews its own Codex access token (TAUCETI_CODEX_AUTO_REFRESH)")
+    if renews:
+        lines.extend(_status_field("credential", renews, width))
 
     if "roadmap" in phases:
         focus = spec.get("roadmap_only")
@@ -1748,6 +1916,10 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
             roadmap_values.append("skip: " + ", ".join(map(str, skips)))
         if spec.get("roadmap_targets"):
             roadmap_values.append("targets: " + str(spec["roadmap_targets"]))
+            if spec.get("roadmap_targets_fallback"):
+                roadmap_values.append("open work when the list offers none")
+        if spec.get("goal"):
+            roadmap_values.append("goal: " + str(spec["goal"]) + (" (only)" if spec.get("goal_only") else ""))
         identities = spec.get("roadmap_extra_identities")
         if isinstance(identities, list) and identities:
             roadmap_values.append("also treat as self: " + ", ".join(map(str, identities)))
@@ -1778,6 +1950,8 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
         options.append("isolated home")
     if spec.get("restart") and spec["restart"] != "always":
         options.append(f"restart: {spec['restart']}")
+    if spec.get("reactions", True) is False:
+        options.append("no reactions")
     if options:
         lines.extend(_status_field("options", options, width))
     # Show extra environment: a worker configured differently from its peers is otherwise
@@ -1800,6 +1974,7 @@ def _worker_status_lines(config: Path, snapshots: list[dict], online: bool, *, w
             "backoff": "backing off",
             "checking-quota": "checking quota",
             "waiting-github": "waiting for GitHub",
+            "waiting-auth": "waiting for a forge to accept its credential",
             "waiting-quota": "waiting for quota",
             "waiting-build-cache": "waiting for a build cache",
         }.get(state, state)
@@ -1822,7 +1997,7 @@ def _worker_status_lines(config: Path, snapshots: list[dict], online: bool, *, w
             requested = _format_age(item["drain_requested_at"])
             lines.extend(_status_field("restart", [f"after the current round (requested {requested} ago)"], width))
         detail = item.get("detail")
-        if state == "backoff":
+        if state in ("backoff", "halted"):
             lines.extend(_status_field("reason", [_backoff_reason(item)], width))
         elif detail:
             # Quota summaries use three spaces between providers. Keeping each provider on its own
@@ -1840,6 +2015,7 @@ def _worker_status_lines(config: Path, snapshots: list[dict], online: bool, *, w
         if item.get("next_action_at") and state in {
             "backoff",
             "waiting-github",
+            "waiting-auth",
             "waiting-quota",
             "waiting-build-cache",
         }:
@@ -1858,6 +2034,12 @@ def _worker_status_lines(config: Path, snapshots: list[dict], online: bool, *, w
             )
         if state == "backoff":
             lines.extend(_status_field("logs", [f"tauceti workers logs {item['id']}"], width))
+        if state == "halted":
+            workers = "tauceti workers"
+            if config != default_workers_config().expanduser().resolve():
+                workers += f" --config {shlex.quote(str(config))}"
+            resume = f"{workers} clear-halt {item['id']}, then {workers} restart {item['id']}"
+            lines.extend(_status_field("resume", [resume], width))
     return lines
 
 
@@ -1978,6 +2160,9 @@ def add_dashboard_worker(
     github_account: str | None = None,
     extra_roadmap_prompt: str | None = None,
     roadmap_targets: str | None = None,
+    roadmap_targets_fallback: bool = False,
+    goal: str | None = None,
+    goal_only: bool = False,
 ) -> WorkerSpec:
     with _config_lock(config):
         try:
@@ -1998,7 +2183,12 @@ def add_dashboard_worker(
             roadmap_targets=_roadmap_targets(
                 str(Path(roadmap_targets).expanduser().resolve()) if roadmap_targets else None, "roadmap_targets"
             ),
+            roadmap_targets_fallback=roadmap_targets_fallback,
+            goal=_goal(goal, "goal"),
+            goal_only=goal_only and bool(goal),
         )
+        if spec.goal and spec.roadmap_targets is not None:
+            raise WorkersError("goal and roadmap_targets are exclusive: a goal is a target list")
         _write_worker_specs(config, [*specs, spec])
     ensure_manager(config)
     return spec
@@ -2395,6 +2585,7 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
                 "--bubble",
                 "--self-tested",
                 "--full-quality",
+                "--all-roadmaps",
             ):
                 values[
                     {
@@ -2405,11 +2596,15 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
                         "--bubble": "bubble",
                         "--self-tested": "self_tested",
                         "--full-quality": "full_quality",
+                        "--all-roadmaps": "all_roadmaps",
                     }[token]
                 ] = True
                 continue
             if token == "--ignore-claims":
                 values["respect_claims"] = False
+                continue
+            if token == "--no-all-roadmaps":
+                values["all_roadmaps"] = False
                 continue
             if token.startswith("--") and "=" in token:
                 token, value = token.split("=", 1)
@@ -2476,8 +2671,9 @@ def add_workers_parser(subparsers) -> None:
         "disable": "persist desired stopped state",
         "restart": "restart one worker after its current round, without changing desired state",
         "remove": "remove a worker definition and stop it",
+        "clear-halt": "show and remove a worker's identity halt record, as that worker",
     }
-    for action in ("enable", "disable", "restart", "remove"):
+    for action in ("enable", "disable", "restart", "remove", "clear-halt"):
         item = actions.add_parser(action, help=descriptions[action])
         item.add_argument("worker_id", help="worker id")
         if action == "restart":
@@ -2531,11 +2727,27 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument("--full-quality", action="store_true", help="run all five quality-pass checks, not Q1, Q2, Q5")
     add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
+    add.add_argument(
+        "--all-roadmaps",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="draw roadmap areas from every roadmap, not only the core ones (--no-all-roadmaps: only the core "
+        "ones, whatever $TAUCETI_ALL_ROADMAPS the runner inherits; neither: as it inherits)",
+    )
     add.add_argument("--roadmap-targets", metavar="FILE", help="operator target list that roadmap rounds author from")
+    add.add_argument(
+        "--roadmap-targets-fallback",
+        action="store_true",
+        help="author open work in a roadmap round the target list offers nothing",
+    )
+    add.add_argument("--goal", metavar="NAME", help="goal of the roadmap repository that roadmap rounds author from")
+    add.add_argument(
+        "--goal-only", action="store_true", help="with --goal, author nothing when no goal item is eligible"
+    )
     add.add_argument("--extra-roadmap-prompt", help="extra guidance for roadmap rounds, appended to the agent's prompt")
     add.add_argument("--source", help="source repository; requires roadmap in --only and one pinned roadmap area")
     add.add_argument("--author-model", help="exact authoring model; needs an explicit --agent")
-    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/kiro agent")
+    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/agy/kiro agent")
     add.add_argument("--pace", help="soft pacing curve as time%%:budget%% points, e.g. 0:10,50:70,90:90")
     for provider in PACE_PROVIDERS:
         add.add_argument(f"--pace-{provider}", help=f"soft pacing curve for {provider}'s windows only")
@@ -2629,9 +2841,13 @@ def cmd_workers(args) -> int:
                     "self_tested": args.self_tested,
                     "full_quality": args.full_quality,
                     "roadmap_skip": [item for item in args.roadmap_skip.split(",") if item],
+                    "all_roadmaps": args.all_roadmaps,
                     "roadmap_targets": str(Path(args.roadmap_targets).expanduser().resolve())
                     if args.roadmap_targets
                     else None,
+                    "roadmap_targets_fallback": args.roadmap_targets_fallback,
+                    "goal": args.goal,
+                    "goal_only": args.goal_only,
                     "stream": args.stream,
                     "isolate_home": args.isolate_home,
                     "claude_billing": args.claude_billing,
@@ -2652,6 +2868,7 @@ def cmd_workers(args) -> int:
                     "pace",
                     "pace_claude",
                     "pace_codex",
+                    "pace_agy",
                 ):
                     value = getattr(args, key, None)
                     if value is not None:
@@ -2675,6 +2892,8 @@ def cmd_workers(args) -> int:
                 )
                 return 130
             return 0
+        if action == "clear-halt":
+            return clear_worker_halt(config, args.worker_id)
         if action == "logs":
             item = next((item for item in worker_snapshots(config=config) if item["id"] == args.worker_id), None)
             if item is None:

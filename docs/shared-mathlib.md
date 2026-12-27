@@ -15,8 +15,10 @@ allowlist (or `workers` in `policy.json`) blocks the workers it leaves out. `pol
 also accepts an `expires_at` UTC epoch with `expiry_mode` (default `required`).
 
 Run `tauceti doctor` to exercise Linux user namespaces, bubblewrap overlay support and
-private copy-up. No root daemon is required. A host without them runs no rounds that need
-Mathlib; the reason names the administrator action.
+private copy-up, in the pool, as a round does first. No root daemon is required. A host
+without them runs no rounds that need Mathlib; the reason names the administrator action.
+`doctor` creates the pool directory if it is missing. The Docker deployment cannot
+run these rounds: see [Rounds that need Mathlib](docker.md#rounds-that-need-mathlib).
 
 ## Layout
 
@@ -53,7 +55,9 @@ The key covers only what changes the closure's build outputs: the revisions of M
 its closure, the Lean toolchain's identity (`lake env lean --version` and the `Init.olean`
 digest), the artifact formats it produces, architecture and system, and compiler-selecting
 environment (`LAKE_OVERRIDE_LEAN`, `LEAN`, `LEAN_SYSROOT`, `LEAN_GITHASH`, `LEAN_CC`,
-`LEAN_AR`, hashed). TauCeti's lakefile, manifest and toolchain text, root-only dependencies,
+`LEAN_AR`, hashed). `LEAN` naming the install's own compiler wrapper (`scripts/tauceti-lean`,
+which execs the toolchain's own Lean) enters the key as the marker `tauceti-lean wrapper`, not as
+its path, which changes with every worker release. TauCeti's lakefile, manifest and toolchain text, root-only dependencies,
 branches, forks, Git remotes and cache transport settings (`LAKE_CONFIG`, `LAKE_CACHE_*`,
 `MATHLIB_CACHE_*`) do not split it. Several keys can share one source revision.
 
@@ -67,7 +71,9 @@ from reader leases. `ready.json` records each regular file's inode, mode, link c
 mtime and ctime; every reuse checks that inventory. Links, special files and hardlink aliases
 are rejected. A damaged published lower is preserved for evidence and writes
 `safety-stop.json`, which blocks every later round until an operator investigates, removes
-the stop file and restores the policy.
+the stop file and restores the policy. An entry that eviction renames into trash while a
+reader is checking its inventory is not damage: that round stops as unavailable and no
+safety stop is written.
 
 ## Views
 
@@ -89,20 +95,28 @@ process. Lock waits are bounded to 25 minutes, then the round stops with the rea
 
 Agents never fetch or resolve Mathlib: the agent-facing `lake` wrapper refuses
 `lake exe cache get` and `lake update` inside a view, and refuses every Lake command while
-the checkout's Mathlib pin differs from the view's. Rebase and repair rounds whose pin is
+the checkout's Mathlib pin differs from the view's. It also answers TauCeti's own
+`lake cache get` as done once the worker has installed those outputs (docs/workers.md, after
+the description of hydration). Rebase and repair rounds whose pin is
 refused prepare main's Mathlib before the agent starts, so integrating main brings the pins
 back into agreement. Verification snapshots keep the package links and copy no Mathlib
 bytes.
 
 ## Reclaiming
 
-At most two Mathlib versions exist per host. A version is a revision: its source tree and
-every build of it. Admitting a new revision first evicts old-layout builds, then versions
-outside current and previous `main` (plus recent bump pins), then the oldest; rounds holding
-an evicted version are killed and abandoned. Eviction hides the version before deleting it.
+At most two Mathlib versions exist per host, plus the newest bump pin recorded in the last
+seven days, which has a slot of its own and is never evicted by the cap. A version is a
+revision: its source tree and every build of it. Admitting a new revision first evicts
+old-layout builds, then versions outside current and previous `main` (plus recent bump pins),
+then the oldest; rounds holding an evicted version are killed and abandoned. Without the bump
+slot, the hours after a bump lands need three versions (the previous pin for unrebased PRs,
+main's, and the next bump PR's), and rounds on each would evict the others in turn. Eviction hides the version before deleting it.
 Collection reclaims trash and dead staging, entries unused for seven days (or oldest unused
-under disk pressure, keeping the free-space reserve of 10% capped at 20 GiB), and source
-trees with no builds left. Leased state is never collected.
+under disk pressure, keeping the free-space reserve of 10% capped at 20 GiB), superseded
+entries at any age, and source trees with no builds left. An entry is superseded when a
+published wrapper-keyed entry has the same spec apart from a hashed `LEAN`: the copies each
+release made while the key hashed the wrapper's path. Publication collects again once its entry
+is in place. Leased state is never collected.
 
 The activity preparer collects small local preparation receipts; status reads only that
 summary (shared, preparing, blocked and idle counts, cache hits, preparation time and

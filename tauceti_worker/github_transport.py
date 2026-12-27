@@ -12,6 +12,7 @@ import contextvars
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -28,6 +29,8 @@ _retry_reads = contextvars.ContextVar("github_retry_reads", default=True)
 _revision = contextvars.ContextVar("github_revision", default="")
 _cache_hit = contextvars.ContextVar("github_cache_hit", default=False)
 _cache_only = contextvars.ContextVar("source_cache_only", default=False)
+_state_fallback = contextvars.ContextVar("github_state_fallback", default=False)
+_pacing_latched = contextvars.ContextVar("github_fallback_pacing_latched", default=False)
 _request_context = contextvars.ContextVar("github_request_context", default=None)
 
 
@@ -108,6 +111,52 @@ def read_context(
         _retry_reads.reset(e)
         _advisory.reset(f)
         _cache_only.reset(g)
+
+
+@contextlib.contextmanager
+def state_fallback(active: bool = True):
+    """Mark the direct reads that stand in for a GitHub state service read that just failed.
+
+    Only these are paced while the service is failing (see FALLBACK_WINDOW): every other read on
+    the host, fresh and direct checks included, never asked the service and is not throttled by
+    its outage."""
+    token = _state_fallback.set(_state_fallback.get() or active)
+    try:
+        yield
+    finally:
+        _state_fallback.reset(token)
+
+
+@contextlib.contextmanager
+def latched_pacing():
+    """Keep pacing a read that was already refused for pacing when it is asked again: readers
+    waiting out the pacer stop asking the service, so the fallback marker expiring meanwhile is not
+    evidence that it recovered."""
+    token = _pacing_latched.set(True)
+    try:
+        yield
+    finally:
+        _pacing_latched.reset(token)
+
+
+def clear_block(resource, since):
+    """Forget this worker's `resource` block recorded at or after `since` (its read then succeeded),
+    so a later unrelated failure is not taken for a GitHub pause."""
+    identity = quota_scope(scope()) or FALLBACK_UNSCOPED
+    worker = hashlib.sha256(os.environ.get("TAUCETI_WORKER_ID", "unknown").encode()).hexdigest()
+    path = root() / "blocked" / identity / (worker + ".json")
+    try:
+        record = json.loads(path.read_text())
+        if record.get("resource") == resource and record.get("time", 0) >= since:
+            path.unlink()
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+
+
+def state_fallback_reads():
+    """Whether reads in this context replace a failed state service read (and a direct context
+    never asked the service)."""
+    return _state_fallback.get() and not _direct.get()
 
 
 def cache_only():
@@ -351,6 +400,11 @@ def stored_shared(key, *, identity):
         return None
 
 
+# How recently a leader must have started for its still-pending attempt to count as a failure
+# when the next caller takes the lock (see shared_read). Older pending attempts are forgotten.
+DEAD_LEADER_WINDOW = 3600
+
+
 def shared_read(
     key,
     fetch,
@@ -362,6 +416,10 @@ def shared_read(
     generation_scope=None,
     coalesce_failures: bool = False,
     keep_base: bool = False,
+    failure_backoff: float = 0,
+    failure_jitter: float = 0,
+    stale_for: float = 0,
+    fallback: dict | None = None,
 ):
     """Coalesce a complete logical read under a per-key lock. Never cache failures.
 
@@ -373,6 +431,17 @@ def shared_read(
     With `keep_base`, a value that a write invalidated while it was fetched is still stored, under
     the generation it began in, so it never answers a read but stays a base for stored_shared.
     The default invokes each caller's fetch after failures, preserving fetch side effects.
+
+    With `failure_backoff`, a leader whose fetch returns None records that under the key's lock,
+    and for that many seconds, lengthened by a random fraction of up to `failure_jitter` of it so
+    hosts do not retry in step, no caller elects a new leader; a stored current result clears the
+    record. A leader that died while fetching (its attempt still pending when the next caller takes
+    the lock, within DEAD_LEADER_WINDOW) counts as a failure too: callers that time out, or a
+    process killed mid-listing, would otherwise start the next listing at once. With `stale_for`,
+    a caller that gets no answer (a failed fetch, a coalesced failure, the backoff or an expired
+    wait) is answered instead by the stored value if it is at most that many seconds old and still
+    of the current generation and revision; `fallback` then receives its `age`. A read that
+    bypasses the shared cache never backs off or reads a stale value.
     """
     identity = identity or scope()
     bypass = not identity or _fresh.get() or os.environ.get("TAUCETI_GITHUB_CACHE_BYPASS") == "1"
@@ -383,9 +452,72 @@ def shared_read(
     requested_at = time.time()
     path = _shared_path(key, identity)
     attempt = path.with_suffix(".attempt")
+    unavailable_marker = _shared_path([*key, "unavailable"], identity)
 
     def current_generation():
         return generation(key) if generation_scope is None else shared_generation(generation_scope)
+
+    def backing_off():
+        if not failure_backoff:
+            return False
+        try:
+            marker = json.loads(unavailable_marker.read_text())
+            # The failing leader chose this backoff's length; older runtimes record none.
+            length = marker.get("for", failure_backoff)
+            if isinstance(length, bool) or not isinstance(length, (int, float)):
+                length = failure_backoff
+            length = min(max(length, failure_backoff), failure_backoff * (1 + failure_jitter))
+            return marker.get("revision", "") == _revision.get() and 0 <= time.time() - marker["time"] < length
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+
+    def record_failure():
+        with contextlib.suppress(OSError):
+            atomic(
+                unavailable_marker,
+                {
+                    "time": time.time(),
+                    "revision": _revision.get(),
+                    "for": failure_backoff * (1 + random.uniform(0, failure_jitter)),
+                },
+            )
+
+    def published_since(started, cached):
+        """Whether a value or a failure was recorded after an attempt that began at `started`."""
+        for record in (cached, None):
+            try:
+                if record is None:
+                    record = json.loads(unavailable_marker.read_text())
+                if record["time"] >= started:
+                    return True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return False
+
+    def last_good(cached):
+        """The stored value as a bounded-age answer when no current one is available, else None."""
+        if not stale_for:
+            return None
+        try:
+            age = time.time() - cached["time"]
+            if (
+                cached["generation"] == current_generation()
+                and cached.get("revision", "") == _revision.get()
+                and 0 <= age <= stale_for
+            ):
+                if fallback is not None:
+                    fallback["age"] = age
+                _cache_hit.set(True)
+                return cached["value"]
+        except (KeyError, TypeError):
+            pass
+        return None
+
+    def stored():
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
 
     if _cache_only.get():
         # Atomic replacement makes an unlocked read safe; waiting on a leader would be a fetch.
@@ -409,18 +541,38 @@ def shared_read(
             atomic(attempt, {"finished_at": time.time(), "revision": _revision.get(), "outcome": outcome})
 
     try:
-        cm = locked(path.with_suffix(".lock"), timeout=lock_timeout)
+        # A caller under a network deadline (the review-index refresher, which holds the host's
+        # refresh lock) waits for this one no longer than its time left. This module also runs as
+        # the standalone `gh` proxy script, where net_connect is not loaded and no deadline is set.
+        net_connect = sys.modules.get("tauceti_worker.net_connect")
+        left = None if net_connect is None else net_connect.remaining()
+        cm = locked(
+            path.with_suffix(".lock"), timeout=lock_timeout if left is None else max(0.0, min(lock_timeout, left))
+        )
         cm.__enter__()
     except LockWaitExpired:
         if coalesce_failures:
             # The leader is still fetching. A second fetch would only compete with it (every
-            # waiter of a slow full listing would start its own), so this wait is unavailable.
-            return None
+            # waiter of a slow full listing would start its own), so this wait is unavailable,
+            # unless the leader has just published a current answer.
+            cached = stored()
+            try:
+                if (
+                    (immutable or cached["generation"] == current_generation())
+                    and cached.get("revision", "") == _revision.get()
+                    and 0 <= time.time() - cached["time"] < ttl
+                ):
+                    _cache_hit.set(True)
+                    return cached["value"]
+            except (KeyError, TypeError):
+                pass
+            return last_good(cached)
         return fetch()
     except OSError:
         return fetch()
     try:
         epoch = current_generation()
+        cached = None
         try:
             cached = json.loads(path.read_text())
             if (
@@ -435,9 +587,29 @@ def shared_read(
                 return cached["value"]
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        if backing_off():
+            # Checked under the lock, so no caller elects a leader after one recorded a failure.
+            return last_good(cached)
         retry_unlocked = False
         refetched = False
         if coalesce_failures:
+            if failure_backoff:
+                try:
+                    previous = json.loads(attempt.read_text())
+                    started = attempt.stat().st_mtime
+                    abandoned = (
+                        previous.get("outcome") == "pending"
+                        and previous.get("revision") == _revision.get()
+                        and 0 <= time.time() - started <= DEAD_LEADER_WINDOW
+                    )
+                except (OSError, ValueError, AttributeError):
+                    abandoned = False
+                if abandoned and not published_since(started, cached):
+                    # We hold the lock, so no leader is running: the last one died mid-fetch,
+                    # before publishing a value or recording its failure.
+                    record_failure()
+                    finished("unavailable")
+                    return last_good(cached)
             try:
                 previous = json.loads(attempt.read_text())
                 completed = previous["finished_at"]
@@ -449,7 +621,7 @@ def shared_read(
                     if previous["outcome"] == "unavailable":
                         # Coalesce only callers that already waited for this attempt.
                         # A request starting after it ended still gets its own fetch.
-                        return None
+                        return last_good(cached)
                     # A successful read invalidated by an overlapping write
                     # needs one new leader, not one full read per waiter.
                     refetched = previous["outcome"] == "invalidated"
@@ -477,6 +649,12 @@ def shared_read(
                         saved = generation_current
                     except OSError:
                         pass
+                if failure_backoff and (value is None or saved):
+                    if value is None:
+                        record_failure()
+                    else:
+                        with contextlib.suppress(OSError):
+                            unavailable_marker.unlink(missing_ok=True)
                 if saved:
                     prune_shared_cache()
                 if saved and coalesce_failures:
@@ -492,7 +670,7 @@ def shared_read(
                         else ("retry" if generation_current else "invalidated")
                     )
                     finished(outcome)
-                return value
+                return last_good(cached) if value is None else value
             except BaseException:
                 finished("retry")
                 raise
@@ -500,6 +678,22 @@ def shared_read(
         cm.__exit__(None, None, None)
     # Exceptions or broken cache storage must not serialize every full fetch.
     return fetch()
+
+
+def stable_read(key, fetch, *, ttl: float, identity=None):
+    """Share an answer about the credential itself (its login, its OAuth scopes) across the host.
+
+    These answers do not depend on a pull request's state, so a fresh or revision-pinned read
+    context must not force another request for them, and unrelated writes do not expire them: only
+    the TTL does, and a different credential has its own key."""
+
+    def read():
+        _fresh.set(False)
+        _revision.set("")
+        _cache_only.set(False)
+        return shared_read(key, fetch, ttl=ttl, identity=identity, generation_scope=["credential", *key])
+
+    return contextvars.copy_context().run(read)
 
 
 def remember_quota(record, identity):
@@ -550,9 +744,9 @@ def remember_quota(record, identity):
 
 
 def record_block(resource, reset, identity=None):
-    identity = quota_scope(identity or scope())
-    if not identity:
-        return
+    # A caller with no quota scope (gh's credential store) is refused like any other: record it
+    # under the identity its fallback reads are paced on, or the stage charges the PR for the wait.
+    identity = quota_scope(identity or scope()) or FALLBACK_UNSCOPED
     worker = hashlib.sha256(os.environ.get("TAUCETI_WORKER_ID", "unknown").encode()).hexdigest()
     try:
         atomic(
@@ -564,9 +758,7 @@ def record_block(resource, reset, identity=None):
 
 
 def blocking_event_since(start):
-    identity = quota_scope(scope())
-    if not identity:
-        return None
+    identity = quota_scope(scope()) or FALLBACK_UNSCOPED
     worker = hashlib.sha256(os.environ.get("TAUCETI_WORKER_ID", "unknown").encode()).hexdigest()
     try:
         r = json.loads((root() / "blocked" / identity / (worker + ".json")).read_text())
@@ -696,6 +888,51 @@ def content_write(args):
     return len(args) > 1 and args[0] in ("pr", "issue") and args[1] in ("create", "comment", "review")
 
 
+def publication_backoff(env=None, *, identity=None) -> float:
+    """Seconds this host's pacer still refuses content writes for the account after a rejection.
+
+    A review admitted now would finish its model work and then sleep in the pacer holding its
+    worker slot, so selection offers other work first while this is positive. Read-only, unlocked.
+    `identity` names a pacing identity directly (the review App's), instead of `env`'s credential.
+    """
+    identity = identity or quota_scope(scope(env))
+    if not identity:
+        return 0.0
+    try:
+        state = json.loads((root() / "quota" / identity / "secondary.json").read_text())
+        until = max(float(state.get("until") or 0), float(state.get("mutation_until") or 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+    return max(0.0, until - time.time())
+
+
+# `gh` commands that only read from GitHub although `proxy_readonly` cannot replay them.
+LOCAL_READS = {("pr", "checkout"), ("repo", "clone"), ("run", "download"), ("release", "download")}
+
+
+def holds_for_writes(args) -> bool:
+    """Whether a write hold (`mutation_until`) applies: anything that may write, when in doubt.
+
+    A content-creation limit holds only writes, so GraphQL mutations however supplied (an inline
+    document, `--input`, `-F query=@file`), any `gh api` call that is not a plain GET, reactions,
+    claims and opaque `gh` commands all wait. Only requests known to read go on.
+    """
+    return not proxy_readonly(args) and tuple(args[:2]) not in LOCAL_READS
+
+
+def write_hold(env) -> float:
+    """Seconds the host still holds writes for this identity (a write rejection or its probe)."""
+    identity = quota_scope(scope(env))
+    if not identity:
+        return 0.0
+    try:
+        state = json.loads((root() / "quota" / identity / "secondary.json").read_text())
+        until = max(float(state.get("mutation_until") or 0), float(state.get("probe_until") or 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+    return max(0.0, until - time.time())
+
+
 def mutation_slot(env):
     """Reserve one account-wide send; never hold the file lock during a request or sleep."""
     identity = quota_scope(scope(env))
@@ -722,6 +959,149 @@ def mutation_slot(env):
             return 0
     except OSError:
         return 0
+
+
+# While the GitHub state service is unavailable, every worker on a host falls back to direct
+# reads under one account. Unpaced, the fleet spent an hour's GraphQL quota about two minutes
+# after each reset (26 Nov 2026). These reads instead draw from a host-wide token bucket whose
+# refill rate spreads the account's remaining quota across the time left before its reset.
+FALLBACK_WINDOW = 120  # Seconds a service fallback keeps direct reads paced.
+FALLBACK_BURST = 20  # Requests a host may send at once before pacing.
+FALLBACK_RESERVE = 200  # Requests per bucket kept for writes and service-independent reads.
+FALLBACK_NOWAIT = 60  # Longest pacing sleep for a caller that otherwise fails fast on quota.
+FALLBACK_UNSCOPED = "unscoped"  # Bucket for callers whose credential gives no quota scope.
+DEFAULT_LIMIT = 5000  # GitHub's hourly user quota, assumed before a response reports one.
+
+
+def _float_env(name, default, low, high):
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return min(high, max(low, value)) if value == value else default
+
+
+def reset_jitter() -> float:
+    """Random spread for a wakeup after a quota reset, so waiting workers do not wake together."""
+    import random
+
+    return random.uniform(0, _float_env("TAUCETI_GH_RESET_JITTER", 120.0, 0.0, 900.0))
+
+
+def note_fallback():
+    """Record that a worker on this host is reading GitHub directly because the service failed."""
+    path = root() / "fallback.json"
+    now = time.time()
+    try:
+        if json.loads(path.read_text()).get("until", 0) > now + FALLBACK_WINDOW / 2:
+            return  # Thousands of failures an hour need not each rewrite the marker.
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        atomic(path, {"until": now + FALLBACK_WINDOW})
+    except OSError:
+        pass
+
+
+def fallback_active() -> bool:
+    try:
+        return json.loads((root() / "fallback.json").read_text()).get("until", 0) > time.time()
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def opaque_buckets(args) -> tuple[str, ...]:
+    """The quota buckets a non-`api` gh command spends, the one it is paced on first.
+
+    Pull request, issue and repository commands find their object with GraphQL; `pr diff` then
+    fetches the diff over REST. `repo sync` and `repo fork` are REST operations.
+    """
+    if args[:2] in (["repo", "sync"], ["repo", "fork"]):
+        return ("core",)
+    if args[:2] == ["pr", "diff"]:
+        return ("graphql", "core")
+    if args[:1] in (["pr"], ["issue"], ["repo"]):
+        return ("graphql",)
+    return ("core",)
+
+
+def _fallback_path(env, resource):
+    # gh can authenticate from its credential store, with no token in the environment and so no
+    # quota scope. Those callers still spend quota: pace them together on one host bucket.
+    identity = quota_scope(scope(env)) or FALLBACK_UNSCOPED
+    return root() / "fallback-pacing" / identity / (resource + ".json")
+
+
+def fallback_slot(env, resource, max_delay):
+    """Reserve one paced direct read. Return (seconds to wait, whether a token was reserved).
+
+    A reservation may run the bucket into debt, so concurrent callers queue behind each other
+    rather than all waking for the same refilled token. While the account's remaining quota is
+    within the reserve nothing is reserved: the caller waits for the reset and asks again, so
+    waiting readers neither share one wakeup nor leave debt for the next window. A wait over
+    `max_delay` reserves nothing either.
+    """
+    path = _fallback_path(env, resource)
+    share = _float_env("TAUCETI_GH_FALLBACK_SHARE", 0.5, 0.01, 1.0)
+    try:
+        with locked(path.with_suffix(".lock"), timeout=5):
+            try:
+                state = json.loads(path.read_text())
+                tokens, updated = float(state["tokens"]), float(state["updated"])
+            except (OSError, ValueError, KeyError, TypeError):
+                tokens, updated = float(FALLBACK_BURST), 0.0
+            now = time.time()
+            known = observed_budget(env).get(resource)
+            if known:
+                remaining, reset = known
+                window = max(60.0, reset - now)
+            else:
+                remaining, reset, window = DEFAULT_LIMIT, None, 3600.0
+            if remaining <= FALLBACK_RESERVE:
+                # The rest of this window is kept for writes; the next one starts unindebted.
+                atomic(path, {"tokens": min(tokens, 0.0), "updated": now})
+                return max(1.0, (reset or now + 60) - now + 2) + reset_jitter(), False
+            rate = share * (remaining - FALLBACK_RESERVE) / window
+            tokens = min(float(FALLBACK_BURST), tokens + max(0.0, now - updated) * rate)
+            delay = 0.0 if tokens >= 1 else (1 - tokens) / rate
+            if delay > max_delay:
+                atomic(path, {"tokens": tokens, "updated": now})
+                return delay, False
+            atomic(path, {"tokens": tokens - 1, "updated": now})
+            return delay, True
+    except LockWaitExpired:
+        # Readers piling up behind a stalled holder must not all go straight to GitHub.
+        return 1.0, False
+    except OSError:
+        return 0.0, True  # Broken local storage never blocks a read.
+
+
+def fallback_charge(env, records, resource, reserved):
+    """Debit the requests and GraphQL points a paced command spent beyond its one reservation."""
+    spent = {}
+    for record in records:
+        if not isinstance(record, dict) or record.get("kind", "http") != "http":
+            continue
+        bucket = record.get("resource") if isinstance(record.get("resource"), str) else resource
+        cost = record.get("graphql_cost") if bucket == "graphql" else None
+        spent[bucket] = spent.get(bucket, 0) + (cost if isinstance(cost, int) and cost > 0 else 1)
+    if reserved:
+        spent[resource] = spent.get(resource, 0) - 1
+    for bucket, extra in spent.items():
+        if extra <= 0 or not re.fullmatch(r"[a-z_-]+", bucket):
+            continue
+        path = _fallback_path(env, bucket)
+        try:
+            with locked(path.with_suffix(".lock"), timeout=5):
+                try:
+                    state = json.loads(path.read_text())
+                    tokens, updated = float(state["tokens"]), float(state["updated"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    tokens, updated = float(FALLBACK_BURST), time.time()
+                # Debt is repaid by the refill; it is bounded by what was actually sent.
+                atomic(path, {"tokens": tokens - extra, "updated": updated})
+        except OSError:
+            pass
 
 
 def parse_trace(stderr: str, *, identity=None, records=None) -> str:
@@ -907,8 +1287,16 @@ def cached_metadata(args, fetch, *, env=None):
 
 
 def execute(argv, *, env=None, wait: bool = False, **kwargs):
-    effective = dict(os.environ if env is None else env)
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tauceti_worker.round_phases import timed
+
+    # Every GitHub CLI call, the agent's through the proxy included, counts toward its round.
+    with timed("github"):
+        return _execute_accounted(argv, env=env, wait=wait, **kwargs)
+
+
+def _execute_accounted(argv, *, env=None, wait: bool = False, **kwargs):
+    effective = dict(os.environ if env is None else env)
     from tauceti_worker import github_outbox
 
     args = argv[1:]
@@ -952,6 +1340,8 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
     args = argv[1:]
     readonly = proxy_readonly(args)
     paced = content_write(args)
+    # Paced writes wait in `mutation_slot`; every other request that may write waits here.
+    held = not paced and holds_for_writes(args)
     if not readonly:
         invalidate(args)
     if effective.get("TAUCETI_REAL_GH"):
@@ -999,12 +1389,26 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
         if endpoint and endpoint.startswith("search/")
         else "core"
     )
+    buckets = (resource,)
+    if endpoint is None:
+        # Opaque commands report no endpoint, but their quota buckets are still known in advance:
+        # a pull request view sent once GraphQL is known exhausted only spends a failed request.
+        buckets = opaque_buckets(args)
+        resource = buckets[0]
     started = time.monotonic()
     ceiling = min(3600, max(0, int(effective.get("TAUCETI_GH_PROXY_WAIT", "3600"))))
     sent_intent = False
-    observed_resource = endpoint is not None
+    # Only a read standing in for a failed state service read is paced; reads that never asked the
+    # service are not throttled by its outage. A command that met a service fallback stays paced
+    # through long quota waits: the marker can expire while every reader on the host sleeps, which
+    # is not evidence of recovery.
+    fallback_read = readonly and not quota_probe and state_fallback_reads()
+    fallback_paced = fallback_read and (_pacing_latched.get() or fallback_active())
+    reserved = None
     while True:
         cooling = cooldown(effective)
+        if held:
+            cooling = max(cooling, write_hold(effective))
         if cooling and not quota_probe:
             if not wait or time.monotonic() - started + cooling > ceiling:
                 record_block("secondary", time.time() + cooling, scope(effective))
@@ -1014,22 +1418,56 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
                 blocked.github_before_request = True
                 return blocked
             time.sleep(cooling)
-        known = observed_budget(effective).get(resource)
-        delay = (
-            max(1, known[1] - time.time() + 2)
-            if observed_resource and known and known[0] == 0 and not quota_probe
-            else 0
-        )
+            # A peer may have extended the hold meanwhile.
+            continue
+        budget_now = observed_budget(effective)
+        exhausted = [(b, budget_now[b]) for b in dict.fromkeys((resource, *buckets)) if budget_now.get(b, (1,))[0] == 0]
+        known = max(exhausted, key=lambda item: item[1][1])[1] if exhausted and not quota_probe else None
+        delay = max(1, known[1] - time.time() + 2) if known else 0
         if delay:
+            bucket = max(exhausted, key=lambda item: item[1][1])[0]
             if not wait or time.monotonic() - started + delay > ceiling:
-                record_block(resource, known[1], scope(effective))
+                record_block(bucket, known[1], scope(effective))
                 blocked = subprocess.CompletedProcess(
-                    argv, 1, "", f"gh: API rate limit exceeded ({resource}); reset at {known[1]}\n"
+                    argv, 1, "", f"gh: API rate limit exceeded ({bucket}); reset at {known[1]}\n"
                 )
                 blocked.github_before_request = True
                 return blocked
-            print(f"gh: API rate limit exhausted ({resource}); waiting {int(delay)}s for reset", file=sys.stderr)
+            # Every worker waiting on this account sees the same reset; spread their wakeups.
+            delay = min(delay + reset_jitter(), max(delay, ceiling - (time.monotonic() - started)))
+            print(f"gh: API rate limit exhausted ({bucket}); waiting {int(delay)}s for reset", file=sys.stderr)
             time.sleep(delay)
+            continue
+        fallback_paced = fallback_paced or (fallback_read and fallback_active())
+        if fallback_paced and reserved is None:
+            # Optional reads yield at once, as they do for other quota waits.
+            limit = ceiling - (time.monotonic() - started)
+            budget = max(0, limit if wait else min(FALLBACK_NOWAIT, limit)) if retry_reads() else 0
+            delay, granted = fallback_slot(effective, resource, budget)
+            if not granted and delay <= 0:
+                # Nothing reserved and nothing to wait for would ask again at once, forever, without
+                # sending the request. Wait a moment, so the ceiling below still ends the loop.
+                delay = 1.0
+            if delay > budget:
+                # A local, short wait: never GitHub's hourly limit. The pacing lasts only while
+                # the service keeps failing, and a real exhausted quota is refused above, so a
+                # caller asks again after at most FALLBACK_NOWAIT seconds instead of sleeping
+                # until the bucket's projected refill.
+                wait = int(max(1, min(delay, FALLBACK_NOWAIT))) + 1
+                record_block("fallback", time.time() + wait, scope(effective))
+                blocked = subprocess.CompletedProcess(
+                    argv, 1, "", f"gh: fallback read pacing ({resource}); Retry-After: {wait}\n"
+                )
+                blocked.github_before_request = True
+                return blocked
+            if granted:
+                reserved = resource
+            if delay:
+                time.sleep(delay)
+            if delay or not granted:
+                # Revalidate quota and cooldowns a peer may have recorded meanwhile, keeping
+                # any reservation; an ungranted wait asks the bucket again.
+                continue
         if paced:
             delay = mutation_slot(effective)
             if delay:
@@ -1053,6 +1491,11 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
 
                 sending(_intent)
                 sent_intent = True
+            if effective.get("_TAUCETI_REVIEW_APP_TOKEN") == "1":
+                from tauceti_worker import review_app
+
+                # A pacing wait can outlast the review App's token; send with a current one.
+                effective = {**review_app.refreshed(effective), "GH_DEBUG": "api"}
             p = subprocess.run(argv, env=effective, capture_output=True, text=True, **kwargs)
         except subprocess.TimeoutExpired as e:
             raw = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else e.stderr or ""
@@ -1060,6 +1503,15 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
             raise
         p.stderr = parse_trace(p.stderr or "", identity=scope(effective), records=records)
         p.github_records = records
+        if fallback_paced:
+            fallback_charge(effective, records, resource, reserved == resource)
+            reserved = None  # A retry is another request and reserves again.
+        if effective.get("_TAUCETI_REVIEW_APP_TOKEN") == "1" and (
+            "HTTP 401" in p.stderr or any(r.get("status") == 401 for r in records if isinstance(r, dict))
+        ):
+            from tauceti_worker import review_app
+
+            review_app.invalidate(effective.get("GH_TOKEN", ""))  # The token this send used.
         if gql:
             traced = next((r["graphql_cost"] for r in reversed(records) if "graphql_cost" in r), None)
             try:
@@ -1128,7 +1580,26 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
                 and content_throttle(p.stdout)
             )
         )
-        content_only = any(r.get("status") == 422 for r in records) and content_throttle(p.stdout)
+        # GitHub's content-creation limit refuses only writes, so hold only writes: reads, claims and
+        # another identity's publications keep working. A rejected read (also one inside a write
+        # command, such as `gh pr comment`'s lookup) or an unknown GraphQL operation holds everything.
+        refused = [r for r in records if r.get("status") == 403]
+        content_only = (
+            any(r.get("status") == 422 for r in records)
+            and content_throttle(p.stdout)
+            or (
+                secondary
+                and not readonly
+                and not creation_cap
+                and refused
+                and all(
+                    r.get("method") not in (None, "GET", "HEAD", "OPTIONS")
+                    and (r.get("endpoint") != "/graphql" or r.get("graphql_operation") == "mutation")
+                    for r in refused
+                )
+                and secondary_type(text) == "secondary:content"
+            )
+        )
         if retryable and secondary and content_only:
             rejected = True
             p.github_retry_safe = True
@@ -1173,7 +1644,6 @@ def _execute(argv, *, env=None, wait: bool = False, _intent=None, **kwargs):
             if primary:
                 actual = {r.get("resource", resource) for r in records if r.get("remaining") == 0} or {resource}
                 resource = next((r.get("resource") for r in reversed(records) if r.get("remaining") == 0), resource)
-                observed_resource = True
                 for bucket in actual:
                     quota_type("primary:" + bucket, records, effective)
             if secondary:
@@ -1406,15 +1876,68 @@ def migrated_history(args):
     return subprocess.CompletedProcess(args, 0, body + "\n", "")
 
 
-def migrated_identity(args):
-    if args not in (["api", "user", "--jq", ".login"], ["api", "/user", "--jq", ".login"]):
+USER_TTL = 3600  # Seconds a pinned credential's `/user` answer is shared on the host.
+
+
+def pinned_login(env=None):
+    """The login this process's credential was verified as at pin time, or None."""
+    env = os.environ if env is None else env
+    login = env.get("_TAUCETI_PINNED_GITHUB_ACCOUNT")
+    if login and login == env.get("TAUCETI_GITHUB_ACCOUNT") and scope(env) == env.get("_TAUCETI_PINNED_GITHUB_SCOPE"):
+        return login
+    return None
+
+
+def pinned_user(args):
+    """Answer a plain `gh api user` for a pinned credential from a shared observation.
+
+    The review engine asks for it on every launch to learn whose comments it may edit; the answer
+    is the identity the worker verified when it pinned this credential. The whole response is kept,
+    so callers reading other fields see GitHub's own object."""
+    login = pinned_login()
+    if not login:
         return None
-    login = os.environ.get("_TAUCETI_PINNED_GITHUB_ACCOUNT")
-    if (
-        login
-        and login == os.environ.get("TAUCETI_GITHUB_ACCOUNT")
-        and scope() == os.environ.get("_TAUCETI_PINNED_GITHUB_SCOPE")
-    ):
+
+    attempted = None
+
+    def fetch():
+        nonlocal attempted
+        attempted = execute(["gh", *args], wait=True)
+        try:
+            body = json.loads(attempted.stdout or "")
+        except ValueError:
+            return None
+        if attempted.returncode or not isinstance(body, dict) or str(body.get("login", "")).lower() != login.lower():
+            return None  # Never share a failure, nor an answer naming another account.
+        return {"stdout": attempted.stdout}
+
+    value = stable_read(["pinned_user", login.lower()], fetch, ttl=USER_TTL)
+    if value is None:
+        return attempted  # GitHub's own answer, never a second request for it.
+    return subprocess.CompletedProcess(args, 0, value["stdout"], "")
+
+
+def migrated_identity(args):
+    plain = args in (["api", "user"], ["api", "/user"])
+    if not plain and args not in (["api", "user", "--jq", ".login"], ["api", "/user", "--jq", ".login"]):
+        return None
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tauceti_worker import review_app
+
+    if plain:
+        # Only a request the review App would send with its own token keeps GitHub's answer; any
+        # other is sent as the pinned account, whose answer the shared copy already is.
+        if review_app.publishing() and review_app.publication_request(args):
+            return None
+        return pinned_user(args)
+    if review_app.publishing():
+        # A review publishing through the App edits only the comments the App's bot wrote.
+        bot = review_app.publishing_login()
+        if bot is None:
+            return subprocess.CompletedProcess(args, 1, "", "gh: review App login is not configured\n")
+        return subprocess.CompletedProcess(args, 0, bot + "\n", "")
+    login = pinned_login()
+    if login:
         event({"kind": "cache_hit", "read": "verified_identity"})
         return subprocess.CompletedProcess(args, 0, login + "\n", "")
     return execute(
@@ -1426,10 +1949,23 @@ def proxy_readonly(args):
     if len(args) > 1 and args[0] == "search" and args[1] in ("code", "commits", "issues", "prs", "repos"):
         return True
     if args[:1] == ["api"]:
+        # A body from a file or stdin, or a field in an attached or combined form, is not inspected
+        # here, so it counts as a write. gh accepts `--input=f`, `--raw-field=k=v`, `-fk=v`, `-ifk=v`.
+        if any(
+            a == "--input" or a not in ("-f", "-F") and re.match(r"--(?:field|raw-field|input)=|-[A-Za-z]*[fF]", a)
+            for a in args
+        ):
+            return False
         if "graphql" in args:
-            document = next((a[6:] for a in args if a.startswith("query=")), None)
-            if document is None:
+            # Only a document given as a separate `-f`/`-F`/`--field`/`--raw-field` value is read.
+            documents = [
+                b[6:]
+                for a, b in zip(args, args[1:], strict=False)
+                if a in ("-f", "-F", "--field", "--raw-field") and b.startswith("query=")
+            ]
+            if len(documents) != 1:
                 return False
+            document = documents[0]
             # Literal search text and variable values can contain "mutation".
             # Only operation declarations in the explicit document determine
             # whether an exhausted request is safe to retry as a read.
@@ -1446,18 +1982,18 @@ def proxy_readonly(args):
                 elif token == "mutation" and depth == 0:
                     return False
             return depth == 0
-        method = next((args[i + 1].upper() for i, a in enumerate(args[:-1]) if a in ("-X", "--method")), None)
-        method = next((a.split("=", 1)[1].upper() for a in args if a.startswith("--method=")), method)
-        if method is not None:
-            return method in ("GET", "HEAD", "OPTIONS")
-        if any(a in ("-f", "-F", "--field", "--raw-field", "--input") for a in args):
-            return False
+        # gh uses the last method given, in any form: `-X POST`, `--method=POST`, `-XPOST`, `-X=POST`, `-iXPOST`.
+        methods = []
         for i, a in enumerate(args):
-            if a in ("-X", "--method") and (i + 1 >= len(args) or args[i + 1].upper() != "GET"):
-                return False
-            if a.startswith("--method=") and a.split("=", 1)[1].upper() != "GET":
-                return False
-        return True
+            if a in ("-X", "--method"):
+                methods.append(args[i + 1] if i + 1 < len(args) else "")
+            elif a.startswith("--method="):
+                methods.append(a.split("=", 1)[1])
+            elif match := re.fullmatch(r"-[A-Za-z]*X=?(.*)", a):
+                methods.append(match[1])
+        if methods:
+            return methods[-1].upper() in ("GET", "HEAD", "OPTIONS")
+        return not any(a in ("-f", "-F", "--field", "--raw-field") for a in args)
     return len(args) > 1 and args[1] in ("list", "view", "status", "checks", "diff", "search")
 
 
@@ -1512,12 +2048,20 @@ if __name__ == "__main__":
         if not readonly:
             invalidate(args)
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from tauceti_worker import review_app
         from tauceti_worker.config import GitHubUnavailable
         from tauceti_worker.constants import EX_GITHUB_WAIT
         from tauceti_worker.github_outbox import NOT_POSTED
+        from tauceti_worker.github_state import last_failure
 
+        # Pace this command only when it replaces a state service read that just failed above.
+        failure = last_failure()
+        replaces_service = bool(failure) and failure.get("reason") != "coverage_unavailable"
+        app_env = None
         try:
-            p = execute(["gh", *args], wait=os.environ.get("TAUCETI_GITHUB_EPHEMERAL") != "1")
+            app_env = review_app.request_environment(args)
+            with state_fallback(replaces_service):
+                p = execute(["gh", *args], env=app_env, wait=os.environ.get("TAUCETI_GITHUB_EPHEMERAL") != "1")
         except GitHubUnavailable as error:
             # The shell caller cannot catch Python exceptions. Preserve the
             # infrastructure wait marker for its owning worker's stage guard.

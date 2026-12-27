@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import tempfile
 from pathlib import Path
@@ -10,11 +13,13 @@ from pathlib import Path
 from tauceti_worker.cost_model import (
     _api_cost,
     _category,
+    _model_family,
     _mutates,
     _parse_claude,
     _parse_codex,
     analyze,
     analyze_review_archive,
+    current_ci_model,
     distribution,
     format_report,
     infrastructure_model,
@@ -523,6 +528,9 @@ assert (
     == 0.25
 )
 assert _api_cost("claude", "claude-opus-5-5", million_input, "2026-09-22") == 4
+# Astra is its own Codex family: an unclassified model is skipped as unpriced even with a price row.
+assert _model_family("codex", "gpt-6-astra") == "astra"
+assert _model_family("claude", "gpt-6-astra") is None
 
 assert distribution([1, 100])["median"] == 50.5
 assert distribution([1, 2, 10, 20])["median"] == 6
@@ -637,6 +645,9 @@ for name in ("fixed", "touched"):
         current_ci["decomposition"][name]["runner_minutes_per_merged_pr"]
         == infra["ci"]["decomposition"][name]["runner_minutes_per_merged_pr"]
     )
+# The CI estimate at the current size needs no AI figure, and matches the LOC model's copy.
+assert current_ci_model(infra, reference_repo_loc=1_000_000, current_repo_loc=2_000_000) == current_ci
+assert current_ci["current_repo_loc"] == 2_000_000
 
 model_groups = {
     "codex/gpt-6-sol/preparation": {
@@ -662,6 +673,7 @@ formatted = format_report(
         "ai_reviews": {"available": False},
         "ai_cost_model": None,
         "infrastructure": infra,
+        "current_ci": current_ci,
         "loc_cost": loc,
     }
 )
@@ -680,5 +692,22 @@ assert (
     < 1e-9
 )
 assert abs(scaling["retained_integrated_linear_usd"] - scaling["integrated_linear_usd"] * 1.1) < 1e-12
+assert "LOC cost: omitted" not in formatted
+
+# A local sample that prices no AI scenario has no LOC model; the CI headline still prints.
+without_ai = format_report(
+    {
+        **report,
+        "ai_sessions": {**report["ai_sessions"], "model_groups": model_groups},
+        "ai_reviews": {"available": False},
+        "ai_cost_model": None,
+        "infrastructure": infra,
+        "current_ci": current_ci,
+    }
+)
+assert "CI model at current N=2.000e+06:" in without_ai
+assert f"${current_ci['equivalent_usd_per_merged_pr']:.2f} equivalent compute" in without_ai
+assert "LOC cost at the current repository size" not in without_ai
+assert "LOC cost: omitted" in without_ai
 
 print("cost model: PASS")

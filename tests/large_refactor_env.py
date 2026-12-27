@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """A PR round tells local verification whether its PR is an approved large refactor."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import subprocess

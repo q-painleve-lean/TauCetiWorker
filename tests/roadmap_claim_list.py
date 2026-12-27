@@ -9,6 +9,9 @@ claims before claiming. This test checks that both prompt variants carry the ste
 naming its owner and `expires_at`, filterable to one roadmap's author claims.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import subprocess
@@ -20,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CLAIM_SH = ROOT / "scripts" / "claim.sh"
 STEP = "**Check the claims other agents hold.**"
-LIST = '"__BIN__/claim.sh" list --full | grep \'^author/<target-roadmap>/\''
+LIST = "\"__BIN__/claim.sh\" list --full | grep '^author/<target-roadmap>/'"
 
 
 class PromptStep(unittest.TestCase):
@@ -56,11 +59,23 @@ class ClaimList(unittest.TestCase):
         return subprocess.run(["bash", str(CLAIM_SH), *args], env=env, capture_output=True, text=True)
 
     def test_list_full_shows_each_lease_with_owner_and_expiry(self):
-        self.assertEqual(self.claim("qp-sol", "acquire", "author/Area/sum-basemultiplicity-le-boundaryintersection", "600").returncode, 0)
+        self.assertEqual(
+            self.claim(
+                "qp-sol", "acquire", "author/Area/sum-basemultiplicity-le-boundaryintersection", "600"
+            ).returncode,
+            0,
+        )
         # A different slug for the same target is not refused: the gap the prompt step covers.
-        self.assertEqual(self.claim("qp-sol-3", "acquire", "author/Area/boundary-base-multiplicity-bound", "600").returncode, 0)
+        self.assertEqual(
+            self.claim("qp-sol-3", "acquire", "author/Area/boundary-base-multiplicity-bound", "600").returncode, 0
+        )
         self.assertEqual(self.claim("qp-fixci", "acquire", "branch/163", "600").returncode, 0)
-        self.assertEqual(self.claim("qp-sol-3", "acquire", "author/Area/sum-basemultiplicity-le-boundaryintersection", "600").returncode, 1)
+        self.assertEqual(
+            self.claim(
+                "qp-sol-3", "acquire", "author/Area/sum-basemultiplicity-le-boundaryintersection", "600"
+            ).returncode,
+            1,
+        )
 
         listed = self.claim("qp-sol-2", "list", "--full")
         self.assertEqual(listed.returncode, 0, listed.stderr)
@@ -68,7 +83,10 @@ class ClaimList(unittest.TestCase):
         authors = {key: json.loads(lease) for key, lease in rows.items() if key.startswith("author/Area/")}
         self.assertEqual(
             set(authors),
-            {"author/Area/sum-basemultiplicity-le-boundaryintersection", "author/Area/boundary-base-multiplicity-bound"},
+            {
+                "author/Area/sum-basemultiplicity-le-boundaryintersection",
+                "author/Area/boundary-base-multiplicity-bound",
+            },
         )
         self.assertIn("branch/163", rows)
         self.assertEqual(authors["author/Area/boundary-base-multiplicity-bound"]["owner"], "qp-sol-3")

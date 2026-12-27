@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """The actual Service wires native source and separately scoped execution."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import socket
 import sys
@@ -142,6 +145,7 @@ class Bootstrap(unittest.TestCase):
             [
                 ("GET", f"repositories/{self.policy.source.native_id}/effective_access", "controller-source-token"),
                 ("GET", f"repositories/{self.policy.source.native_id}/effective_access", "source-git-token"),
+                ("GET", "orgs/TauCetiProject/teams?limit=50&page=1", "controller-source-token"),
             ],
         )
 

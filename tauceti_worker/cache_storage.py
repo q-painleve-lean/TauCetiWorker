@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import shutil
 import stat
@@ -16,12 +17,227 @@ LOW = 0.15
 TARGET = 0.20
 CRITICAL = 0.05
 MIN_PRIVATE_RECLAIM = 256 * 1024**2
+# The full inventory stats every file of the pool and of every worker's build trees (tens of
+# millions on a fleet host), which keeps that much filesystem metadata cached, so the kernel
+# reports the memory as unavailable. Collections in between reuse the last complete inventory,
+# grown by the device's own growth since, and do a full one at once when free space nears the
+# target or that estimate reaches the cap.
+INVENTORY_INTERVAL = 12 * 3600
+# A full inventory that itself finds the caches over their cap is repeated for the cap alone only
+# this often. Where workers' own build trees hold most of the bytes, deletion cannot get under the
+# cap, so a walk every run (every 20 minutes on a busy host) only confirms it again while keeping
+# the metadata of every walked name cached (tauchonki, December 2026: about 150M names per walk).
+# Free space nearing the target still takes a full inventory at once.
+CAP_INVENTORY_INTERVAL = 6 * 3600
+INVENTORY_PRESSURE_CHECK = 30  # seconds between free-space checks during a walk that may use the whole run
+INVENTORY_RETRY = 3600  # after a full inventory that did not finish within its run's deadline
 
 
-def headroom(total, fraction):
-    """Percentage thresholds on small disks, bounded free-byte reserves on fleet disks."""
+def _hours(name, default):
+    """Seconds from an hours setting in the environment; ``default`` when unset or invalid."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw) * 3600
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        from .config import log
+
+        log(f"cache storage: ignoring {name}={raw!r}; it must be a non-negative number of hours")
+        return default
+    return value
+
+
+def inventory_interval():
+    """Seconds between full inventories (``TAUCETI_CACHE_INVENTORY_HOURS``, default 12)."""
+    return _hours("TAUCETI_CACHE_INVENTORY_HOURS", INVENTORY_INTERVAL)
+
+
+def cap_inventory_interval():
+    """Seconds between full inventories the cap alone asks for once one has found it exceeded
+    (``TAUCETI_CACHE_CAP_INVENTORY_HOURS``, default 6), never more than ``inventory_interval``."""
+    return min(_hours("TAUCETI_CACHE_CAP_INVENTORY_HOURS", CAP_INVENTORY_INTERVAL), inventory_interval())
+
+
+# On very large disks the collector's reserves grow with the disk, above their fixed ceilings: a
+# 60 GiB reserve on a 3.5 TiB host let free space fall below that host's 60 GiB health alarm before
+# any reclamation began (chungus2, decision 411). Disks under 1.6 TiB keep the fixed ceilings.
+LARGE_DISK_SHARE = {LOW: 0.025, TARGET: 0.03}
+
+
+def headroom(total, fraction, *, scaled=True):
+    """Percentage thresholds on small disks, bounded free-byte reserves on fleet disks.
+
+    LOW (collection starts) and TARGET (collection stops) grow on very large disks
+    (``LARGE_DISK_SHARE``). Admission's critical latch and the workers' emergency band pass
+    ``scaled=False``: they keep the fixed 20 and 40 GiB, so a large host recovers from critical
+    headroom as soon as before. So does the free-space trigger for a full inventory: on a large
+    host a walk costs tens of millions of names, and collection between full inventories
+    reuses the last one."""
     ceiling = {CRITICAL: 20, LOW: 40, TARGET: 60}[fraction] * 1024**3
+    if scaled:
+        ceiling = max(ceiling, int(total * LARGE_DISK_SHARE.get(fraction, 0)))
     return min(int(total * fraction), ceiling)
+
+
+# The free space the shared build cache keeps on its filesystem, whatever its size limit. Between
+# hourly collections the pool grew by 20 to 30 GiB on a shared 3.5 TiB disk that often had only 60
+# to 120 GiB free (chungus2, December 2026). A fixed size, not a share of the disk: 5% of that
+# disk (about 175 GiB) is above the free space it normally has, so nearly every round would prune.
+FREE_FLOOR_GIB = 100
+FLOOR_PRUNE_SECONDS = 60  # one prune where a build enters the cache
+FLOOR_PRUNE_SPACING = 120  # between prunes on one host
+FLOOR_CHECK_SECONDS = 1.0  # between a prune's free-space checks
+
+
+def free_floor(total):
+    """Free bytes the build cache keeps on a filesystem of ``total`` bytes: below them, collection
+    is urgent and a store into the cache prunes it (``keep_floor``).
+
+    ``TAUCETI_CACHE_FREE_FLOOR_GIB`` sets it for a host (0 turns it off). The default, 100 GiB,
+    never exceeds the low-water share (15%) of a small disk, where collection starts anyway."""
+    default = min(FREE_FLOOR_GIB * 1024**3, int(total * LOW))
+    raw = os.environ.get("TAUCETI_CACHE_FREE_FLOOR_GIB")
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw) * 1024**3
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        from .config import log
+
+        log(f"cache storage: ignoring TAUCETI_CACHE_FREE_FLOOR_GIB={raw!r}; it must be a non-negative number of GiB")
+        return default
+    return int(value)
+
+
+def restored(usage, floor):
+    """Free space at which pressure collection of the pool stops: its usual target, or the floor."""
+    return max(headroom(usage.total, TARGET), floor)
+
+
+def _gib(value):
+    return f"{value / 1024**3:.1f} GiB"
+
+
+def keep_floor(pool=None, *, prune=True, stop=None, seconds=FLOOR_PRUNE_SECONDS):
+    """Called where builds enter the shared cache: keep its filesystem's free space above the floor.
+
+    Above the floor this is one statvfs. Below it, the collector is asked to run (it collects urgently
+    there), and with ``prune`` this process also evicts, for at most ``seconds`` (and only until
+    ``stop()``), canonical objects that no checkout, private store or open file uses, as the
+    collector's sweep does; names a checkout recorded at its last relink are kept. At most one prune
+    runs per host per ``FLOOR_PRUNE_SPACING``. Never raises: the cache is maintenance, and a round
+    must not wait on or fail because of it. Returns the prune's report, or None."""
+    from .config import log
+
+    try:
+        return _keep_floor(pool, prune=prune, stop=stop, seconds=seconds)
+    except Exception as error:  # noqa: BLE001 - maintenance; the collector and the next store retry
+        log(f"build cache floor: deferred ({type(error).__name__}: {error})")
+        return None
+
+
+def _keep_floor(pool, *, prune, stop, seconds):
+    from .canonical_store import store, sweep
+    from .config import log
+    from .retention import LIFETIME, locked, open_files, remove, request_cleanup
+
+    pool = expanded_cache.root() if pool is None else Path(pool)
+    if not (pool / "owner.json").is_file():
+        return None
+    try:
+        initialize(pool)  # the collector's ownership checks: an owned directory, not a link
+    except (OSError, ValueError) as error:
+        log(f"build cache floor: not checked: {error}")
+        return None
+    usage = shutil.disk_usage(pool)
+    floor = free_floor(usage.total)
+    if usage.free >= floor:
+        return None
+    if stop is not None and stop():
+        return None
+    request_cleanup()
+    directory = store(pool)
+    if any(path.is_symlink() for path in (directory, directory / "objects", directory / "uses")):
+        log(f"build cache floor: {directory} or its objects are links; no prune")
+        return None
+    if not prune or not (directory / "objects").is_dir():
+        log(f"build cache floor: {_gib(usage.free)} free, under the {_gib(floor)} floor; collection requested")
+        return None
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(locked(directory / "floor-prune.lock"))
+        except BlockingIOError:
+            return None  # another prune on this host is running
+        marker = directory / "floor-prune.json"
+        now = time.time()
+        last = read_json(marker).get("at", 0)
+        if isinstance(last, (int, float)) and not isinstance(last, bool) and 0 <= now - last < FLOOR_PRUNE_SPACING:
+            return None
+        atomic_json(marker, dict(at=now))
+        started = time.monotonic()
+        opened = open_files()
+        if opened is None:
+            # Without the open-file observation an evicted object could be one a process holds.
+            log(
+                f"build cache floor: {_gib(usage.free)} free, under the {_gib(floor)} floor; open files unknown, no prune"
+            )
+            return None
+        report = dict(removed=[], protected=[], errors=[])
+        checked = [started, False]
+
+        def done():
+            # Back above the floor: the rest is the collector's, at its own pace.
+            if stop is not None and stop():
+                return True
+            if time.monotonic() - checked[0] >= FLOOR_CHECK_SECONDS:
+                checked[0] = time.monotonic()
+                checked[1] = shutil.disk_usage(pool).free >= floor
+            return checked[1]
+
+        freed = sweep(
+            pool,
+            report,
+            urgent=False,
+            now=now,
+            lifetime=LIFETIME,
+            remove=remove,
+            reconcile_budget=0,
+            opened=opened,
+            deadline=started + seconds,
+            stop=done,
+            housekeeping=False,
+        )
+        after = shutil.disk_usage(pool).free
+        summary = dict(
+            at=now,
+            free_before=usage.free,
+            free_after=after,
+            floor=floor,
+            freed_bytes=freed,
+            evicted_objects=report.get("evicted_objects", 0),
+            seconds=round(time.monotonic() - started, 1),
+        )
+        report.update(summary)
+        with contextlib.suppress(OSError):
+            atomic_json(marker, summary)
+        log(
+            f"build cache floor: pruned {summary['evicted_objects']} unused objects, {_gib(freed)}, in "
+            f"{summary['seconds']:.1f}s; free {_gib(usage.free)} -> {_gib(after)} (floor {_gib(floor)})"
+            + (
+                "; back above the floor"
+                if after >= floor
+                else "; stopped at its time limit"
+                if report.get("deferred")
+                else ""
+            )
+            + (f"; {report['errors_count']} errors" if report.get("errors_count") else "")
+        )
+        return report
 
 
 def initialize(pool):
@@ -75,11 +291,14 @@ INVENTORY_CHECK_EVERY = 4096  # entries between deadline checks: cheap, yet well
 class _Clock:
     """One deadline counter for a whole inventory, across every root it walks."""
 
-    def __init__(self, deadline):
-        self.deadline, self.entries = deadline, 0
+    def __init__(self, deadline, abort=None):
+        self.deadline, self.entries, self.abort = deadline, 0, abort
+        self.names = 0  # directory entries the walk listed, for the report
 
     def check(self, *, now=False):
         self.entries += 1
+        if (now or self.entries % INVENTORY_CHECK_EVERY == 0) and self.abort is not None and self.abort():
+            raise InventoryDeferred("disk pressure")
         if (now or self.entries % INVENTORY_CHECK_EVERY == 0) and self.deadline is not None:
             if time.monotonic() >= self.deadline:
                 raise InventoryDeferred("inventory deadline")
@@ -124,6 +343,7 @@ def _scan(root, clock):
                         break
                     except OSError:
                         break  # an unreadable listing: skip the rest of it, as os.walk does
+                    clock.names += 1
                     clock.check()
                     try:
                         found = entry.stat(follow_symlinks=False)
@@ -147,7 +367,7 @@ def _overlapping(roots):
     return len(unique) < len(resolved) or any(parent in unique for root in unique for parent in root.parents)
 
 
-def inventory(paths, *, protected=(), owners=None, details=None, private=None, deadline=None):
+def inventory(paths, *, protected=(), owners=None, details=None, private=None, deadline=None, abort=None, walked=None):
     """Allocated bytes, deduplicated by inode across both pool and private hard links.
 
     `named_bytes` counts every name, as `du --count-links` would: hard-linked files count once per
@@ -160,10 +380,19 @@ def inventory(paths, *, protected=(), owners=None, details=None, private=None, d
     [bytes, names seen, links, protected, {owner: names}]. ``private`` receives, per
     (device, owner), the bytes of that owner's unprotected single-link files that were not
     remembered. Raises InventoryDeferred once ``deadline`` (time.monotonic) has passed, checked
-    before, during and after the walk."""
+    before, during and after the walk. ``walked`` receives ``names``: the entries listed, also when
+    the walk is deferred."""
     seen, result = {}, {}
     owners = owners or {}
-    clock = _Clock(deadline)
+    clock = _Clock(deadline, abort)
+    try:
+        return _inventory(paths, protected, owners, details, private, clock, seen, result)
+    finally:
+        if walked is not None:
+            walked["names"] = clock.names
+
+
+def _inventory(paths, protected, owners, details, private, clock, seen, result):
     clock.check(now=True)
     roots = [root for root in paths if root.is_dir() and not root.is_symlink()]
     remember_all = _overlapping(roots)
@@ -240,7 +469,7 @@ def admit(cfg):
         usage = shutil.disk_usage(location)
         marker = activity_root() / f"critical-{location.stat().st_dev}.json"
         critical = usage.free < headroom(usage.total, CRITICAL)
-        if usage.free < headroom(usage.total, LOW):
+        if usage.free < max(headroom(usage.total, LOW), free_floor(usage.total)):
             from .retention import request_cleanup
 
             request_cleanup()
@@ -250,9 +479,9 @@ def admit(cfg):
             with contextlib.suppress(OSError, ValueError):
                 atomic_json(marker, dict(active=True))
         critical = critical or read_json(marker).get("active", False)
-        if critical and usage.free < headroom(usage.total, LOW):
+        if critical and usage.free < headroom(usage.total, LOW, scaled=False):
             raise AdmissionUnavailable(
-                f"disk headroom low: {usage.free / 1024**3:.1f} GiB free; new work retries automatically above {headroom(usage.total, LOW) / 1024**3:.1f} GiB free",
+                f"disk headroom low: {usage.free / 1024**3:.1f} GiB free; new work retries automatically above {headroom(usage.total, LOW, scaled=False) / 1024**3:.1f} GiB free",
                 state="waiting-storage",
             )
         if critical:
@@ -260,8 +489,110 @@ def admit(cfg):
                 marker.unlink(missing_ok=True)
 
 
-def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
-    from .retention import LIFETIME, cache_roots, fresh_report, note, open_files, past, remove, workspace_idle
+_INVENTORY_KEYS = ("managed_bytes", "externally_linked_bytes", "protected_bytes", "named_bytes", "unique_inodes")
+
+
+def _recorded_at(record):
+    from .retention import _stamp
+
+    return _stamp(record.get("at")) if isinstance(record, dict) else 0
+
+
+def _retry_wait(record):
+    """After consecutive full inventories that missed their deadline: 1, 2, 4... hours, up to the
+    interval. A host whose walk never fits its run's budget must not repeat the futile walk hourly."""
+    deferrals = record.get("deferrals", 0) if isinstance(record, dict) else 0
+    if isinstance(deferrals, bool) or not isinstance(deferrals, int) or deferrals <= 0:
+        return 0
+    return min(inventory_interval(), INVENTORY_RETRY * 2 ** min(deferrals - 1, 16))
+
+
+def _retry_due(record, now):
+    """Whether a retried walk may have the whole run: the backoff counts from the last such long
+    walk (``extended_at``), not from ``attempted_at``. Short walks for the cap run every run and
+    rewrite ``attempted_at``, so counting from it would never let the backoff elapse."""
+    from .retention import _stamp
+
+    extended = _stamp(record.get("extended_at")) if isinstance(record, dict) else 0
+    return now - extended >= _retry_wait(record)
+
+
+def _plan(record, pool, observed, now):
+    """("full", why), ("estimated", per-device totals) or ("unknown", None).
+
+    Estimated totals come from the last complete inventory: a device's cache can have grown by at
+    most the device's own growth since, unless other data on it shrank meanwhile; the interval
+    bounds how long such an underestimate can last. "unknown" is a deferred inventory's view: no
+    totals, and a full inventory is retried only after _retry_wait."""
+    from .retention import _stamp
+
+    attempted = _stamp(record.get("attempted_at")) if isinstance(record, dict) else 0
+    waiting = now - attempted < _retry_wait(record)
+    if any(usage.free < headroom(usage.total, TARGET, scaled=False) for _, usage, _ in observed.values()):
+        # A walk that missed its deadline is not repeated every run while space stays short: it
+        # took half of each such run and decided nothing (chungus2, 22 December 2026: 604 s over
+        # 5.58M names). Deletion needs no inventory.
+        return ("unknown", None) if waiting else ("full", "free space")
+    at = _recorded_at(record)
+    if not at or record.get("pool") != str(pool) or not isinstance(record.get("devices"), dict):
+        return ("unknown", None) if waiting else ("full", "no inventory")
+    estimate = {}
+    for device, (_, usage, cap) in observed.items():
+        row = record["devices"].get(str(device))
+        if not isinstance(row, dict) or not all(
+            isinstance(row.get(key), int) and not isinstance(row.get(key), bool)
+            for key in (*_INVENTORY_KEYS, "used_bytes")
+        ):
+            return ("unknown", None) if waiting else ("full", "new filesystem")
+        growth = max(0, usage.total - usage.free - row["used_bytes"])
+        estimate[device] = dict({key: row[key] for key in _INVENTORY_KEYS}, managed_bytes=row["managed_bytes"] + growth)
+        if estimate[device]["managed_bytes"] > cap:
+            # Growth since an inventory that was under the cap may have crossed it: look now. One
+            # that already found it over is repeated for the cap alone only after a pause.
+            if row["managed_bytes"] <= cap or now - at >= cap_inventory_interval():
+                return "full", "cap"
+    if now - at >= inventory_interval() and not waiting:
+        return "full", "interval"
+    return "estimated", estimate
+
+
+def identifying(entry, payload):
+    """The payload files whose links show that a build tree uses this pool entry: its module
+    outputs (``o`` in ``entry.json``, the .olean files) and its own archive (``l``), or all of it
+    when that list is unreadable or names a file the entry lacks.
+
+    Artifact names are content hashes, so a module's .c, .ilean or .ir.sig is often byte-identical
+    across its versions and one inode serves many entries. A busy checkout linking its current
+    version's .c does not use an older version's entry, and deleting that entry only drops its pool
+    name of the shared file (chungus2, December 2026: one busy checkout's .c and .ilean links kept
+    150k of 230k entries, about 49 GiB that only the pool held, from every collection)."""
+    data = read_json(entry / "entry.json").get("data")
+    outputs = data.get("o") if isinstance(data, dict) else None
+    if not isinstance(outputs, list) or not outputs or not all(isinstance(name, str) for name in outputs):
+        return payload
+    names = set(outputs)
+    if isinstance(data.get("l"), str):
+        names.add(data["l"])
+    found = [(path, info) for path, info in payload if path.name in names]
+    if not set(outputs) <= {path.name for path, _ in found}:
+        return payload  # an incomplete entry: judge it by everything it holds
+    return found
+
+
+def collect(configs, *, dry=False, now=None, opened=..., deadline=None, run_deadline=None):
+    """``deadline`` bounds this collection; ``run_deadline`` (both time.monotonic()), the whole
+    collector run, which a full inventory may use up once a shorter one has missed its deadline."""
+    from .retention import (
+        LIFETIME,
+        fresh_report,
+        note,
+        open_files,
+        past,
+        pressure_roots,
+        reclaim_idle_build_trees,
+        remove,
+        workspace_idle,
+    )
 
     now = time.time() if now is None else now
     pool = expanded_cache.root()
@@ -280,49 +611,155 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
     request = activity_root() / "cache-pressure.json"
     if opened is ...:
         opened = open_files()
+    # Below the low-water mark, idle workers' build trees go first: while they link the pool's
+    # files, deleting pool entries frees nothing. Before free space is observed, so the plan below
+    # sees what is left.
+    # They get half of this collection's time at most: pool deletion, which frees the blocks once
+    # the trees' links are gone, needs the rest.
+    reclaim_idle_build_trees(
+        configs,
+        report,
+        opened=opened,
+        dry=dry,
+        deadline=None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2,
+    )
+    reclaimed_trees = bool(report.get("idle_build_trees", {}).get("workers"))
     protected = {
         cfg.checkout / name
         for cfg in configs
         if not workspace_idle(cfg, opened)
         for name in (".lake", "lake-packages", "build")
     }
-    owners = {path: cfg.wid for cfg in configs for path, _ in cache_roots(cfg)}
+    # What a pressure request could free per worker: a running loop keeps its Lake store
+    # (`retention.pressure_roots`), so a store counts only for a worker seen with no loop (none
+    # is seen without an open-file observation).
+    owners = {path: cfg.wid for cfg in configs for path, _ in pressure_roots(cfg, live=not workspace_idle(cfg, opened))}
     from .canonical_store import Guard
 
     # Pool copies are deleted only while no process holds them open (open fds add no link).
     guard = Guard(opened=opened or ())
     details, private_candidates = {}, {}
-    # The walk gets half the time, so deletion always has the rest.
-    walk = None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2
-    try:
-        before = inventory(
-            paths, protected=protected, owners=owners, details=details, private=private_candidates, deadline=walk
-        )
-    except InventoryDeferred:
-        # Without the full picture, still delete oldest-first: each candidate's own link counts and
-        # locks decide, and urgency comes from free space alone. Private reclamation waits for a
-        # complete walk.
-        report.setdefault("deferred", []).append("shared-cache-inventory")
-        before, details, private_candidates = {}, {}, {}
+    # Free space is observed before any walk, so growth during the walk counts as later growth.
+    observed = {}
+    for path in paths:
+        if not path.exists():
+            continue
+        device = path.stat().st_dev
+        if device not in observed:
+            observed[device] = (path, *limits(path))
+    record_path = activity_root() / "cache-inventory.json"
+    record = read_json(record_path)
+    if not isinstance(record, dict):
+        record = {}
+    mode, plan = _plan(record, pool, observed, now)
+    reason = plan if mode == "full" else None
+    if any(usage.free < headroom(usage.total, LOW, scaled=False) for _, usage, _ in observed.values()):
+        # Still below the low-water mark after idle build trees went: no walk. One takes half the
+        # run on a large host, and what deletion needs here (each candidate's own links, free
+        # space) it does not provide.
+        mode, plan, reason = "skipped", None, "low free space"
+    elif mode == "estimated" and reclaimed_trees:
+        # The last inventory counted the trees just deleted, and an estimate only ever grows it.
+        mode, plan, reason = "skipped", None, "build trees reclaimed"
+    if mode == "estimated":
+        before = plan
+        # Entries a checkout links are kept until a full inventory tells busy from idle checkouts,
+        # but only while one is recent: where full inventories keep missing their deadline, expiry
+        # falls back to each candidate's own links, as a deferred inventory's does.
+        conservative = now - _recorded_at(record) < 2 * inventory_interval()
+    elif mode in ("unknown", "skipped"):
+        if mode == "unknown":
+            report.setdefault("deferred", []).append("shared-cache-inventory")
+        before, conservative = {}, False
+    else:
+        conservative = False
+        # The walk gets half the time, so deletion always has the rest. A cold walk can need more,
+        # and a full inventory is rare: after a deferred one it may use the whole run but a minute,
+        # leaving this run's deletions and per-worker phases to the next run. Never when free space
+        # is short: then deletion, which needs no inventory, must not wait. A cap exceeded with
+        # space to spare also extends, but only once the retry backoff has elapsed: a walk for the
+        # cap does not wait for it, and one that never fits must not take every run from deletion.
+        # Space running short still stops a long walk (``abort``).
+        walk = None if deadline is None else time.monotonic() + max(0.0, deadline - time.monotonic()) / 2
+        abort, pressured_walk, walked, extended = None, [], {}, False
+        if (
+            walk is not None
+            and run_deadline is not None
+            and _retry_wait(record)
+            and reason != "free space"
+            and _retry_due(record, now)
+        ):
+            walk = max(walk, run_deadline - min(60.0, max(0.0, run_deadline - time.monotonic()) / 20))
+            extended = True
+            checked = [time.monotonic()]
+
+            def abort():
+                # Space can run short during a long walk: stop it, and deletion gets the run's rest.
+                if time.monotonic() - checked[0] < INVENTORY_PRESSURE_CHECK:
+                    return False
+                checked[0] = time.monotonic()
+                for path, _, _ in observed.values():
+                    with contextlib.suppress(OSError):
+                        usage = shutil.disk_usage(path)
+                        if usage.free < headroom(usage.total, TARGET, scaled=False):
+                            pressured_walk.append(path)
+                            return True
+                return False
+
+        started = time.monotonic()
+        try:
+            before = inventory(
+                paths,
+                protected=protected,
+                owners=owners,
+                details=details,
+                private=private_candidates,
+                deadline=walk,
+                abort=abort,
+                walked=walked,
+            )
+            recorded = dict(at=now, attempted_at=now, pool=str(pool), devices={})
+            for device, (_, usage, _) in observed.items():
+                row = before.get(device, {})
+                row = {key: row.get(key, 0) for key in _INVENTORY_KEYS}
+                recorded["devices"][str(device)] = dict(row, used_bytes=usage.total - usage.free)
+        except InventoryDeferred:
+            # Without the full picture, still delete oldest-first: each candidate's own link counts and
+            # locks decide, and urgency comes from free space alone. Private reclamation waits for a
+            # complete walk.
+            report.setdefault("deferred", []).append("shared-cache-inventory")
+            mode, before, details, private_candidates = "deferred", {}, {}, {}
+            deferrals = record.get("deferrals", 0)
+            deferrals = deferrals if isinstance(deferrals, int) and not isinstance(deferrals, bool) else 0
+            recorded = dict(record, attempted_at=now, deferrals=max(0, deferrals) + 1)
+            if extended:
+                recorded["extended_at"] = now
+            if pressured_walk:
+                deadline = max(deadline, run_deadline)
+        if not dry:
+            try:
+                atomic_json(record_path, recorded)
+            except OSError as error:
+                note(report, "errors", f"{record_path}: {error}")
+    report["inventory"] = dict(mode=mode, reason=reason, at=now if mode == "full" else _recorded_at(record))
+    if mode in ("full", "deferred"):
+        report["inventory"].update(names_walked=walked.get("names", 0), seconds=round(time.monotonic() - started, 1))
     for (device, _), (size, _, _, busy, labels) in details.items():
         if not busy and labels:
             for worker in labels:
                 key = device, worker
                 private_candidates[key] = private_candidates.get(key, 0) + size // len(labels)
+    # Read once: the setting does not change during a run, and a bad one is logged once.
+    pool_floor = free_floor(shutil.disk_usage(pool).total) if owned else 0
     devices = {}
-    for path in paths:
-        if not path.exists():
-            continue
-        device = path.stat().st_dev
-        if device in devices:
-            continue
-        usage, cap = limits(path)
+    for device, (path, usage, cap) in observed.items():
         devices[device] = dict(
             before[device] if device in before else dict(managed_bytes=0),
             device=device,
             total=usage.total,
             free_before=usage.free,
             limit_bytes=cap,
+            floor_bytes=pool_floor if owned and device == pool.stat().st_dev else free_floor(usage.total),
             path=str(path),
         )
     pressured = [
@@ -332,10 +769,15 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
     ]
     pool_device = pool.stat().st_dev if owned else None
     urgent = str(pool_device) in pressured
-    if owned and "shared-cache-inventory" in report.get("deferred", []):
-        # The pool's size is unknown: free space alone decides, up to the usual target.
+    if owned:
+        # Under the floor, pool collection is urgent whatever the inventory says.
         usage = shutil.disk_usage(pool)
-        urgent = urgent or usage.free < headroom(usage.total, TARGET)
+        urgent = urgent or usage.free < pool_floor
+    if owned and mode in ("unknown", "skipped", "deferred"):
+        # The pool's size is unknown: free space alone decides, up to the usual target (on a very
+        # large disk, up to where collection starts).
+        usage = shutil.disk_usage(pool)
+        urgent = urgent or usage.free < max(headroom(usage.total, TARGET, scaled=False), headroom(usage.total, LOW))
     # Oldest reuse first. These are disposable entries, not source or accounting records.
     candidates = []
     for entry in (pool / "entries").glob("*") if owned else ():
@@ -362,8 +804,13 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
     def held(path, info):
         """Protected: in a protected root by any name. A single-link file has only this name."""
         row = details.get((info.st_dev, info.st_ino))
+        # A link made since a full walk passed (a build restoring this output) is not in the
+        # inventory yet: keep the entry until the next one sees it. The walk remembered every
+        # inode it saw with more than one link, so a forgotten one had a single link then.
         if row is not None:
-            return row[3]
+            return row[3] or info.st_nlink > row[2]
+        if mode == "full" and info.st_nlink > 1:
+            return True
         return (os.path.realpath(path) + os.sep).startswith(tuple(protected_roots))
 
     removed_bytes = {device: 0 for device in devices}
@@ -384,9 +831,11 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
         if out_of_time():
             break
         usage, cap = limits(pool)
+        if not urgent and not dry and usage.free < pool_floor:
+            urgent = True  # free space fell below the floor during this run (rounds keep storing)
         if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
             continue
-        if urgent and not dry and usage.free >= headroom(usage.total, TARGET) and remaining <= cap:
+        if urgent and not dry and usage.free >= restored(usage, pool_floor) and remaining <= cap:
             urgent = False
             if now - stamp((clock, entry, key)) < LIFETIME:
                 continue
@@ -395,6 +844,12 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
         try:
             with expanded_cache.locked(pool, key, readonly=dry):
                 disposable_stage = entry.parent.name in ("downloads", "staging", "helpers")
+                # Hydration refreshes the reuse stamp under this key's shared lock, so it can land
+                # between the look above and this lock: decide expiry again on the stamp now held.
+                if not urgent and now - stamp((clock, entry, key)) < LIFETIME:
+                    continue
+                if disposable_stage and now - stamp((clock, entry, key)) < 4 * 3600:
+                    continue
                 names = (
                     list(entry.rglob("*"))
                     if disposable_stage
@@ -402,18 +857,35 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
                 )
                 payload = [p for p in names if p.is_file() and p.name != "entry.json"]
                 infos = [p.stat() for p in payload]
-                if not disposable_stage and any(held(p, i) for p, i in zip(payload, infos, strict=True)):
+                # A busy build tree protects the entry it uses, judged by the entry's own outputs.
+                outputs = [] if disposable_stage else identifying(entry, list(zip(payload, infos, strict=True)))
+                if any(held(p, i) for p, i in outputs):
                     note(report, "protected", str(entry))
                     continue
+                output_names = {p.name for p, _ in outputs}
                 # Pool-only bundles are linked only by pool names: the entry alias, the legacy
                 # artifacts/ copy and the canonical object. Private links cannot be reclaimed by
                 # deleting a pool name, so don't churn warm entries.
                 from .canonical_store import pool_aliases, release
 
+                aliases = [len(pool_aliases(pool, p.name, i)) for p, i in zip(payload, infos, strict=True)]
+                if (
+                    conservative
+                    and not disposable_stage
+                    and any(
+                        i.st_nlink > 1 + count
+                        for p, i, count in zip(payload, infos, aliases, strict=True)
+                        if p.name in output_names
+                    )
+                ):
+                    # Without this run's inventory a checkout's link cannot be told busy from idle:
+                    # keep the entry until the next full inventory decides.
+                    note(report, "protected", f"{entry}: linked outside the pool; the next full inventory decides")
+                    continue
                 reclaimable = sum(
                     i.st_blocks * 512
-                    for p, i in zip(payload, infos, strict=True)
-                    if i.st_nlink <= (1 if entry.is_dir() else 0) + max(1, len(pool_aliases(pool, p.name, i)))
+                    for i, count in zip(infos, aliases, strict=True)
+                    if i.st_nlink <= (1 if entry.is_dir() else 0) + max(1, count)
                 )
                 if not disposable_stage and urgent and now - stamp((clock, entry, key)) < LIFETIME and not reclaimable:
                     continue
@@ -468,6 +940,15 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
                 note(report, "protected", str(path))
             except FileNotFoundError:
                 continue
+    if owned and not dry:
+        # Bundle deletion may have restored the target already (or found nothing to delete):
+        # the canonical sweep then evicts only what has expired. Free space may also have fallen
+        # below the floor since this run began.
+        usage, cap = limits(pool)
+        if urgent and usage.free >= restored(usage, pool_floor) and remaining <= cap:
+            urgent = False
+        elif usage.free < pool_floor:
+            urgent = True
     if owned:
         from .canonical_store import sweep
 
@@ -502,6 +983,21 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
                 reclaimed_bytes=max(0, usage.free - row["free_before"]),
             )
         )
+    if not dry and mode in ("full", "estimated") and any(removed_bytes.values()):
+        # Later estimates start from the last inventory: carry this run's known removals into it,
+        # with the device's use measured after them, so a cap deletion met is not pressure again.
+        stored = read_json(record_path)
+        rows = stored.get("devices") if isinstance(stored, dict) else None
+        if isinstance(rows, dict) and stored.get("pool") == str(pool):
+            for row in report["filesystems"]:
+                kept = rows.get(str(row["device"]))
+                if isinstance(kept, dict) and row["device"] in after:
+                    kept["managed_bytes"] = row["managed_bytes"]
+                    kept["used_bytes"] = row["total"] - row["free_bytes"]
+            try:
+                atomic_json(record_path, stored)
+            except OSError as error:
+                note(report, "errors", f"{record_path}: {error}")
     report["managed_bytes"] = sum(row["managed_bytes"] for row in report["filesystems"])
     report["named_bytes"] = sum(row.get("named_bytes", 0) for row in report["filesystems"])
     report["unique_inodes"] = sum(row.get("unique_inodes", 0) for row in report["filesystems"])
@@ -513,7 +1009,16 @@ def collect(configs, *, dry=False, now=None, opened=..., deadline=None):
         if row["managed_bytes"] > row["limit_bytes"] or row["free_bytes"] < headroom(row["total"], LOW)
     ]
     report["pressure"] = bool(pressured)
-    if not dry:
+    # Only a full inventory knows each worker's private bytes. Under pressure, a collection without one
+    # keeps the last full one's request open, as its selected worker may be in a long
+    # round, rather than cancel it or let it lapse before the next full inventory.
+    if not dry and mode in ("estimated", "skipped", "unknown") and pressured:
+        asked = read_json(request)
+        until = asked.get("until") if isinstance(asked, dict) else None
+        if asked.get("workers") and isinstance(until, (int, float)) and not isinstance(until, bool) and until > now:
+            with contextlib.suppress(OSError):
+                atomic_json(request, dict(asked, until=max(until, now + 7200)))
+    elif not dry:
         busy_workers = set()
         for cfg in configs if pressured else ():
             try:

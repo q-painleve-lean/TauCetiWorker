@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Activity counts are local, replay-safe, and never fall back to upstream reads."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import io
 import json
@@ -14,6 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -203,7 +208,7 @@ class ActivityTests(unittest.TestCase):
             )
             self.assertEqual(sync.call_count, 1)
         with patch("tauceti_worker.activity_live.atomic_json", wraps=a.atomic_json) as publish:
-            a.prepare(now=self.now + 1)
+            a.prepare(now=time.time() + 1)
         views = [call for call in publish.call_args_list if call.args[0].name != "preparation-error.json"]
         self.assertTrue(views)
         self.assertTrue(all(call.kwargs.get("durable") is False for call in views), views)
@@ -211,7 +216,7 @@ class ActivityTests(unittest.TestCase):
         for path in (a.root() / "summary.json", a.scope_path("workers", "worker"), a.scope_path("groups", "machine")):
             path.write_text("")  # Simulate a disposable cache lost during a power failure.
         self.assertFalse(a.cached()["available"])
-        a.prepare(now=self.now + 2)
+        a.prepare(now=time.time() + 2)
         for selection in ({}, {"worker": "worker"}, {"group": "machine"}):
             restored = a.cached(**selection)
             self.assertTrue(restored["available"], restored)
@@ -388,6 +393,179 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(s["interrupted_unfinished"], 1)
         self.assertEqual(s["running"], 0)
 
+    def test_a_target_list_with_no_eligible_item_has_its_own_outcome(self):
+        from tauceti_worker.config import NoEligibleTarget, NoProgress, SourceUnavailable, TargetsPassedOver
+
+        rounds = {}
+        for name, exc in (
+            ("none", NoEligibleTarget("the target list offers nothing to author")),
+            ("plain", NoProgress("cannot read pull requests for the target list")),
+            ("passed", TargetsPassedOver("none of the 8 eligible target(s) tried this round can be taken")),
+            ("read", SourceUnavailable("open pull requests are unavailable")),
+        ):
+            r = a.Round("worker")
+            r.select("roadmap")
+            r.finish(exc)
+            rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            outcome = {
+                name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(
+            outcome, {"none": "no-eligible-target", "plain": "no-progress", "passed": "no-progress", "read": "failed"}
+        )
+
+    def test_a_pre_agent_preparation_timeout_is_no_progress(self):
+        # tauchonki, 15 Dec: shared Mathlib's `lake env lean --version` timed out before any agent
+        # started. Other preparation outages (a refused view, a broken checkout) stay failures.
+        from tauceti_worker.agents import BuildCacheUnavailable
+        from tauceti_worker.round_storage import SharedViewMismatch
+
+        rounds = {}
+        for name, exc in (
+            (
+                "timeout",
+                BuildCacheUnavailable(
+                    "shared Mathlib preparation unavailable: Command ['lake', 'env', 'lean', '--version']"
+                    " timed out after 120 seconds",
+                    timed_out=True,
+                ),
+            ),
+            ("refused", BuildCacheUnavailable("shared Mathlib preparation unavailable: Lean toolchain is unavailable")),
+            ("view", SharedViewMismatch("shared Mathlib view changed")),
+            ("crash", RuntimeError("agent session crashed")),
+            ("unrelated", type("Unrelated", (Exception,), {"timed_out": True})("an unrelated timeout")),
+        ):
+            r = a.Round("worker")
+            r.select("fix")
+            r.finish(exc)
+            rounds[name] = r.id
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            outcome = {
+                name: db.execute("SELECT outcome FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+                for name, rid in rounds.items()
+            }
+        self.assertEqual(
+            outcome,
+            {"timeout": "no-progress", "refused": "failed", "view": "failed", "crash": "failed", "unrelated": "failed"},
+        )
+
+    def test_round_metrics_record_phases_from_every_process_and_resources_in_either_order(self):
+        from tauceti_worker import round_phases
+        from tauceti_worker.config import ClaimCollision
+
+        r = a.Round("worker")
+        journal = os.environ[round_phases.ENV]
+        r.select("fix")
+        round_phases.record("cache_preparation", 240.5)
+        round_phases.record("agent", 1800)
+        # A child process of the round (an agent's `gh` against Forgejo) writes to the same journal.
+        child = (
+            "import sys; sys.path.insert(0, sys.argv[1]); from tauceti_worker import round_phases as p;"
+            " p.record('forgejo', 12.25); p.record('forgejo', 0.75); p.record('unknown', 9)"
+        )
+        subprocess.run([sys.executable, "-c", child, str(Path(__file__).resolve().parent.parent)], check=True)
+        with round_phases.timed("verify"):
+            pass
+        # The resource sampler finishes after the round, so its receipt may be ingested first.
+        a.emit(
+            "resource_report",
+            key=r.id + ":resources",
+            round_id=r.id,
+            wall_seconds=2400.0,
+            cpu_seconds=900.5,
+            max_rss_bytes=2**30,
+        )
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+        r.finish()
+        self.assertNotIn(round_phases.ENV, os.environ)
+        self.assertFalse(Path(journal).exists())
+        waited = a.Round("worker")
+        waited.select("review")
+        waited.finish(ClaimCollision("peer owns this PR"))
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+            row = dict(db.execute("SELECT * FROM round_metrics WHERE round_id=?", (r.id,)).fetchone())
+            wait = dict(db.execute("SELECT * FROM round_metrics WHERE round_id=?", (waited.id,)).fetchone())
+        self.assertEqual((row["cpu"], row["max_rss"]), (900.5, 2**30))
+        self.assertEqual(
+            (row["cache_preparation"], row["agent"], row["forgejo"], row["review"], row["github"]),
+            (240.5, 1800.0, 13.0, None, None),
+        )
+        self.assertGreaterEqual(row["verify"], 0)
+        self.assertLess(row["wall"], 60)  # The round's own clock wins over the sampler's.
+        self.assertIsNotNone(row["selection"])
+        self.assertEqual(
+            json.loads(row["phase_counts"]), {"agent": 1, "cache_preparation": 1, "forgejo": 2, "verify": 1}
+        )
+        self.assertEqual((wait["cpu"], wait["selection"] is not None), (None, True))
+        with contextlib.closing(a._connect()) as db:
+            outcomes = dict(
+                db.execute(
+                    "SELECT m.round_id, r.kind || ':' || r.outcome FROM round_metrics m JOIN rounds r ON r.id=m.round_id"
+                )
+            )
+        self.assertEqual(outcomes, {r.id: "fix:completed", waited.id: "review:waiting"})
+        # Phase receipts are not round lifecycle receipts.
+        with contextlib.closing(a._connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM rounds").fetchone()[0], 2)
+
+    def test_round_phase_recording_never_raises(self):
+        from tauceti_worker import round_phases
+
+        with patch.dict(os.environ, {round_phases.ENV: self.tmp.name + "/missing/dir/round.jsonl"}):
+            round_phases.record("agent", 5)
+            with round_phases.timed("agent"):
+                pass
+        self.assertEqual(round_phases.collect(Path(self.tmp.name) / "absent.jsonl"), dict(seconds={}, counts={}))
+        # A fresh activity root stays private when the round creates it for its journal.
+        with patch.dict(os.environ, {"TAUCETI_ACTIVITY_DIR": self.tmp.name + "/fresh/activity"}):
+            a.Round("worker").finish()
+            self.assertEqual(Path(self.tmp.name + "/fresh/activity").stat().st_mode & 0o777, 0o700)
+        # A killed round never collects its journal; preparation removes it once it is days old.
+        stale, live = a.root() / "phases" / "killed.jsonl", a.root() / "phases" / "running.jsonl"
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        for path in (stale, live):
+            round_phases.record("agent", 1, path)
+        os.utime(stale, (time.time() - 3 * 86400,) * 2)
+        with contextlib.closing(a._connect()) as db, db:
+            a._consume(db, [])
+        self.assertEqual((stale.exists(), live.exists()), (False, True))
+
+    def test_live_round_kind_follows_its_latest_selection(self):
+        def kind(rid):
+            with contextlib.closing(a._connect()) as db, db:
+                a._consume(db, [])
+                return db.execute("SELECT kind FROM rounds WHERE id=?", (rid,)).fetchone()[0]
+
+        r = a.Round("worker")
+        r.select("review")
+        self.assertEqual(kind(r.id), "review")
+        pending = a.root() / "pending"
+        # Later selections apply in sequence order, not receipt arrival or clock order,
+        # including an older selection that reaches a later collector run.
+        with patch.object(a.time, "time", return_value=self.now - 60):
+            r.select("roadmap")
+        held = {path: path.read_bytes() for path in pending.glob("*.json")}
+        for path in held:
+            path.unlink()
+        r.select("fix")
+        self.assertEqual(kind(r.id), "fix")
+        for path, body in held.items():
+            path.write_bytes(body)
+        self.assertEqual(kind(r.id), "fix")
+        r.finish()
+        self.assertEqual(kind(r.id), "fix")
+        # A selection receipt replayed after the finish cannot relabel the finished round.
+        a.emit("round_selected", round_id=r.id, worker="worker", round_type="review", selection=99)
+        self.assertEqual(kind(r.id), "fix")
+        with contextlib.closing(a._connect()) as db, db:
+            self.assertIsNone(db.execute("SELECT 1 FROM round_selections WHERE round_id=?", (r.id,)).fetchone())
+
     def test_deferred_creation_keeps_origin_and_reconciles_without_moving_finish(self):
         from tauceti_worker import github_outbox as outbox
 
@@ -401,7 +579,11 @@ class ActivityTests(unittest.TestCase):
             outbox.finish(path, subprocess.CompletedProcess(argv, 1, "", "rate limit exceeded"), before_request=True)
             a.observation("unconfirmed")
             r.finish()
-            a.prepare(now=self.now + 1)
+            # Preparation counts only what happened by its `now`. Rounds and receipts record the real
+            # clock, which a loaded runner can carry seconds past setUp's, so a preparation that must
+            # see them is timed from the clock rather than from self.now (as below and elsewhere).
+            prepared = time.time() + 1
+            a.prepare(now=prepared)
             with contextlib.closing(a._connect()) as db:
                 before = dict(db.execute("SELECT * FROM rounds WHERE id=?", (original,)).fetchone())
                 self.assertEqual(before["outcome"], "unconfirmed")
@@ -418,7 +600,7 @@ class ActivityTests(unittest.TestCase):
                 ),
             ):
                 self.assertEqual(outbox.drain(env), [])
-        a.prepare(now=self.now + 2)
+        a.prepare(now=max(prepared + 1, time.time() + 1))
         with contextlib.closing(a._connect()) as db:
             after = dict(db.execute("SELECT * FROM rounds WHERE id=?", (original,)).fetchone())
             self.assertEqual(after, {**before, "outcome": "completed"})
@@ -541,7 +723,7 @@ class ActivityTests(unittest.TestCase):
                 self.assertEqual(outbox.drain(env), [])
                 self.assertEqual(read.call_count, 1)
                 self.assertEqual(read.call_args.args[0][:3], ["gh", "api", "graphql"])
-        a.prepare(now=self.now + 1)
+        a.prepare(now=time.time() + 1)
         self.assertEqual(a.cached()["summary"]["rounds"]["total"]["roadmap"], dict(finished=1, failed=0, unknown=0))
 
     def test_legacy_publication_does_not_borrow_the_draining_round(self):
@@ -566,7 +748,7 @@ class ActivityTests(unittest.TestCase):
                 {"argv": ["pr", "create"]}, SimpleNamespace(stdout="https://github.com/org/repo/pull/7")
             )
         with patch.object(a, "observe", side_effect=AssertionError("No configured endpoint")):
-            a.prepare(now=self.now + 1)
+            a.prepare(now=time.time() + 1)
         s = a.cached()["summary"]
         self.assertEqual(s["pr_windows"]["total"]["authored"], 1)
         self.assertEqual(s["unknown_prs"], 1)
@@ -609,7 +791,11 @@ class ActivityTests(unittest.TestCase):
             fleet_events.mutation(  # GitHub PR #5 is a different PR from Forgejo #5.
                 {"argv": ["pr", "create"]}, SimpleNamespace(stdout="https://github.com/TauCetiProject/TauCeti/pull/5")
             )
-            with patch.object(activity_forgejo, "_get", side_effect=get), patch.object(a, "observe", return_value=None):
+            with (
+                patch.object(activity_forgejo, "_get", side_effect=get),
+                patch.object(a, "observe", return_value=None),
+                patch.object(activity_forgejo, "measure"),  # Landed PRs' measurements are tested separately.
+            ):
                 a.prepare(config, now=self.now + 1)
                 self.assertEqual(sum(p.startswith("/pulls/") for p in requests), 3)
                 s = a.cached(group=machine)["summary"]
@@ -623,6 +809,213 @@ class ActivityTests(unittest.TestCase):
                 a.prepare(config, now=self.now + 1 + activity_forgejo.INTERVAL)
                 self.assertEqual([p for p in requests if p.startswith("/pulls/")], [])
                 self.assertIn("since=", requests[0])
+
+    def test_an_interrupted_forgejo_backfill_resumes_at_its_page(self):
+        from tauceti_worker import activity_forgejo
+
+        machine = "11e2756f00000000"
+        config = Path(self.tmp.name) / "workers.toml"
+        config.write_text('version = 1\n[[workers]]\nid = "w"\nforgejo = true\nnew_pr_forge = "forgejo"\n')
+        pages = {
+            p: [
+                dict(number=10 * p + i, state="open", title="t", closed_at=None, pull_request=dict(merged=False))
+                for i in range(2)
+            ]
+            for p in (1, 2, 3, 4)
+        }
+        requests, failing = [], {3}
+
+        def get(repo, path):
+            requests.append(path)
+            if path.startswith("/issues"):
+                page = int(path.rsplit("page=", 1)[1].split("&")[0])
+                if page in failing:
+                    failing.discard(page)
+                    raise OSError("slow page")
+                return pages.get(page, [])
+            number = int(path.rsplit("/", 1)[1])
+            return dict(
+                number=number, created_at="2026-12-01T00:00:00Z", head=dict(label=f"x-{number}", ref="r", sha="")
+            )
+
+        with (
+            patch.dict(os.environ, {"TAUCETI_FLEET_MACHINE_ID": machine}),
+            patch.object(activity_forgejo, "_get", side_effect=get),
+            patch.object(a, "observe", return_value=None),
+            patch.object(activity_forgejo, "measure"),
+        ):
+            a.prepare(config, now=self.now + 1)
+            listed = [p for p in requests if p.startswith("/issues")]
+            self.assertEqual(len(listed), 3)  # pages 1 and 2, then page 3 fails
+            # A failure on the overlap page (2) does not move the checkpoint back from page 3.
+            requests.clear()
+            failing.add(2)
+            a.prepare(config, now=self.now + 2)
+            self.assertEqual([p for p in requests if p.startswith("/issues")][-1][-6:], "page=2")
+            requests.clear()
+            a.prepare(config, now=self.now + 2)
+            listed = [p for p in requests if p.startswith("/issues")]
+            # Resumed one page before the failed page, not restarted at page 1.
+            self.assertTrue(listed[0].endswith("page=2"), listed)
+            self.assertFalse(any(p.endswith("page=1") for p in listed))
+            requests.clear()
+            a.prepare(config, now=self.now + 3 + activity_forgejo.INTERVAL)
+            listed = [p for p in requests if p.startswith("/issues")]
+            # The backfill completed; incremental passes start from when it began.
+            since = datetime.fromtimestamp(self.now + 1 - activity_forgejo.SLACK, UTC).isoformat()
+            self.assertIn(urllib.parse.urlencode({"since": since}), listed[0])
+
+    def test_landed_forgejo_prs_record_lean_loc_and_review_passes_once(self):
+        from tauceti_worker import activity_forgejo
+
+        machine = "11e2756f00000000"
+        config = Path(self.tmp.name) / "workers.toml"
+        config.write_text('version = 1\n[[workers]]\nid = "w"\nforgejo = true\nnew_pr_forge = "forgejo"\n')
+
+        def iso(at):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+        def board(round, head):
+            meta = json.dumps(dict(round=round, head_sha=head, mode="commit"))
+            return dict(body=f"<!--tauceti-scoreboard-->\nScores\n<!--tauceti-meta:v1 {meta}-->")
+
+        bors = activity_forgejo.BORS_MERGED_PREFIX
+        landed = dict(state="closed", closed_at=iso(self.now - 1800), pull_request=dict(merged=False))
+        issues = [dict(landed, number=n, title=bors + "feat: x") for n in (6, 8)]
+        files = {
+            6: [
+                dict(filename="A.lean", additions=300, deletions=2),
+                dict(filename="B.lean", additions=50, deletions=0),
+                dict(filename="README.md", additions=7, deletions=1),
+            ],
+            8: [dict(filename="C.lean", additions=10, deletions=0)],  # The listing misses a file.
+        }
+        totals = {6: (357, 3), 8: (20, 0)}
+        comments = {6: [dict(body="LGTM"), board(1, "old"), board(2, "final")], 8: [board(1, "final")]}
+        requests = []
+
+        def get(repo, path, timeout=10):
+            requests.append(path)
+            if path.startswith("/issues?"):
+                return issues if "page=1" in path else []
+            number = int(path.split("/")[2].split("?")[0])
+            if path.endswith("/files?limit=50&page=1"):
+                return files[number]
+            if path.endswith("/comments"):
+                return comments[number]
+            if "?" in path:
+                return []
+            head = dict(label=f"roadmap/x-fleet-11e2756f-{number}", ref=f"refs/pull/{number}/head", sha="final")
+            additions, deletions = totals[number]
+            return dict(
+                number=number, created_at=iso(self.now - 3600), head=head, additions=additions, deletions=deletions
+            )
+
+        with (
+            patch.dict(os.environ, {"TAUCETI_FLEET_MACHINE_ID": machine}),
+            patch.object(activity_forgejo, "_get", side_effect=get),
+            patch.object(a, "observe", return_value=None),
+        ):
+            a.prepare(config, now=self.now + 1)
+            costs = a.cached(group=machine)["summary"]["costs"]["windows"]["24h"]
+            self.assertEqual((costs["known_loc_prs"], costs["missing_loc_prs"]), (1, 1))
+            self.assertEqual(costs["landed_loc_added"], 350)
+            with contextlib.closing(a._connect()) as db:
+                counts = dict(db.execute("SELECT number,count FROM pr_review_counts").fetchall())
+            self.assertEqual(counts, {6: 3, 8: 1})
+            # Measured PRs are not read again; the incomplete one waits for its retry.
+            requests.clear()
+            a.prepare(config, now=self.now + 2)
+            self.assertEqual([p for p in requests if p.startswith("/pulls/")], [])
+            files[8].append(dict(filename="D.lean", additions=10, deletions=0))
+            a.prepare(config, now=self.now + 2 + activity_forgejo.RETRY)
+            costs = a.cached(group=machine)["summary"]["costs"]["windows"]["24h"]
+            self.assertEqual((costs["known_loc_prs"], costs["missing_loc_prs"]), (2, 0))
+            self.assertEqual(costs["landed_loc_added"], 370)
+
+    def test_forgejo_review_passes_skip_malformed_boards_and_reject_unsafe_counters(self):
+        from tauceti_worker.activity_forgejo import review_passes
+
+        def board(meta):
+            return dict(body=f"<!--tauceti-scoreboard-->\n<!--tauceti-meta:v1 {meta}-->")
+
+        good = board(json.dumps(dict(round=2, head_sha="h")))
+        self.assertEqual(review_passes([board("{not json"), good], "h"), 2)
+        self.assertIsNone(review_passes([good], "other"))
+        self.assertIsNone(review_passes([board(json.dumps(dict(round=2**63, head_sha="h")))], "h"))
+        self.assertIsNone(review_passes([good, board(json.dumps(dict(round=2**53 - 2, head_sha="h")))], "h"))
+
+    def test_failing_forgejo_measurement_does_not_block_older_landings(self):
+        import urllib.error
+
+        from tauceti_worker import activity_forgejo
+
+        with contextlib.closing(a._connect()) as db, db:
+            for number, age in ((1, 100), (2, 200)):
+                db.execute(
+                    "INSERT INTO prs(repo,number,worker,scope,created,landed,state) VALUES (?,?,?,?,?,?,'CLOSED')",
+                    ("forgejo:x", number, "w", "m", self.now - 1000, self.now - age),
+                )
+        reads = []
+
+        def get(repo, path, timeout=10):
+            reads.append(path)
+            if path.startswith("/pulls/1"):
+                raise urllib.error.HTTPError(path, 500, "server error", {}, None)
+            if path == "/pulls/2":
+                return dict(head=dict(sha="h2"), additions=1, deletions=0)
+            if path.startswith("/pulls/2/files"):
+                return [dict(filename="A.lean", additions=1, deletions=0)] if "page=1" in path else []
+            return []
+
+        env = dict(TAUCETI_FORGEJO_ORIGIN="https://forge.invalid")
+        with (
+            contextlib.closing(a._connect()) as db,
+            patch.object(activity_forgejo, "repository", return_value=SimpleNamespace(key="forgejo:x")),
+            patch.object(activity_forgejo, "_get", side_effect=get),
+        ):
+            for at in (self.now, self.now + 1):
+                activity_forgejo.measure(db, at, [], env)
+            self.assertEqual([tuple(r) for r in db.execute("SELECT number,added FROM pr_loc")], [(2, 1)])
+        # The failed PR waits for its retry instead of being read on every pass.
+        self.assertEqual(reads.count("/pulls/1"), 1)
+
+    def test_forgejo_read_cut_short_by_the_pass_budget_is_not_a_failure(self):
+        from tauceti_worker import activity_forgejo
+
+        with contextlib.closing(a._connect()) as db, db:
+            for number, age in ((1, 100), (2, 200)):
+                db.execute(
+                    "INSERT INTO prs(repo,number,worker,scope,created,landed,state) VALUES (?,?,?,?,?,?,'CLOSED')",
+                    ("forgejo:x", number, "w", "m", self.now - 1000, self.now - age),
+                )
+        clock = [0.0]
+
+        def get(repo, path, timeout=10):
+            if path.startswith("/pulls/1") or path.startswith("/issues/1"):
+                clock[0] += 3  # PR 1 is slow but completes; PR 2's read then meets the budget.
+                if path == "/pulls/1":
+                    return dict(head=dict(sha="h1"), additions=0, deletions=0)
+                return []
+            clock[0] += timeout
+            raise TimeoutError("timed out")
+
+        def run():
+            errors = []
+            with (
+                contextlib.closing(a._connect()) as db,
+                patch.object(activity_forgejo, "repository", return_value=SimpleNamespace(key="forgejo:x")),
+                patch.object(activity_forgejo, "_get", side_effect=get),
+                patch.object(activity_forgejo.time, "monotonic", side_effect=lambda: clock[0]),
+                db,
+            ):
+                activity_forgejo.measure(db, self.now, errors, {})
+                return errors, [r[0] for r in db.execute("SELECT number FROM pr_review_counts ORDER BY number")]
+
+        # PR 2 is cut short by the budget: no error, and no attempt recorded.
+        self.assertEqual(run(), ([], [1]))
+        # Next pass PR 2 comes first with a whole budget; it still cannot finish, so it backs off.
+        self.assertEqual(run(), (["Forgejo PR measurements unavailable; normal refresh will retry"], [1, 2]))
 
     def test_missing_finishes_show_start_windows_latest_round_and_scope(self):
         # These were all discovered together. Recent counts must use their
@@ -727,6 +1120,16 @@ class ActivityTests(unittest.TestCase):
         a.prepare(now=time.time())
         self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
 
+    def test_transport_wait_with_no_eligible_target_is_a_wait(self):
+        from tauceti_worker.config import NoEligibleTarget
+
+        r = a.Round("worker")
+        r.select("roadmap")
+        with patch("tauceti_worker.github_transport.blocking_event_since", return_value={"reset": self.now + 60}):
+            r.finish(NoEligibleTarget("the target list offers nothing to author"))
+        a.prepare(now=time.time())
+        self.assertEqual(a.cached()["summary"]["rounds"]["total"], {})
+
     def test_missing_stale_and_failed_server_do_not_fallback_or_retry_early(self):
         a.emit("pr_created", repository="org/repo", pr=7)
         a.emit("pr_created", repository="org/repo", pr=8)
@@ -809,6 +1212,24 @@ class ActivityTests(unittest.TestCase):
             "PR reporting: org/roadmap access denied (HTTP 403); open/landed counts may be stale", output.getvalue()
         )
         self.assertIn("Retrying in background", output.getvalue())
+
+    def test_unmirrored_repository_is_not_observed_and_leaves_refresh_work(self):
+        a.emit("pr_created", repository="TauCetiProject/TauCetiRoadmap", pr=7)
+        env = {
+            "TAUCETI_GITHUB_STATE_URL": "https://state.example",
+            "TAUCETI_GITHUB_STATE_TOKEN_FILE": "/not-read-by-mock",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch.object(a, "observe", side_effect=AssertionError("github-state no longer holds Roadmap")),
+        ):
+            a.prepare(now=self.now + 1)
+        with contextlib.closing(a._connect()) as db:
+            pending = db.execute(
+                "SELECT 1 FROM report_pr_refresh WHERE repo='TauCetiProject/TauCetiRoadmap' AND next_at IS NOT NULL"
+            ).fetchall()
+        self.assertEqual(pending, [])
+        self.assertEqual(a.cached()["errors"], [])
 
     def test_observation_errors_expire_without_refresh_work_and_survive_retry_delay(self):
         a.emit("pr_created", repository="org/roadmap", pr=7)

@@ -14,6 +14,7 @@ no inference.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -29,6 +30,7 @@ from .controller import Controller
 from .ports import (
     AdmissionSnapshot,
     Adoption,
+    BotPullRequest,
     CandidatePhase,
     CandidateRun,
     FastForwardResult,
@@ -37,6 +39,7 @@ from .ports import (
     PullRequest,
     Status,
     Task,
+    recovery_body,
 )
 
 
@@ -173,7 +176,8 @@ class FakeRun:
     batch_id: str
     members: list[int]
     created_at: float
-    verdict: str  # pass, fail, infrastructure, scope-fail, bump-guard-fail, build-only, cancel, lost, no-status
+    # pass, fail, infrastructure, scope-fail, bump-guard-fail, build-only, not-built, cancel, lost, no-status
+    verdict: str
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
     status: str = "queued"
     conclusion: str | None = None
@@ -233,6 +237,8 @@ class FakeGitHub:
         self.repository_labels: dict[str, tuple[str, str]] = {}
         self.closed: dict[int, str] = {}
         self.statuses: dict[tuple[str, str], Status] = {}
+        self.main_integration_requests: list[tuple[int, str, str]] = []
+        self.main_integration_options: list[dict[str, str]] = []
         self.declaration_records: dict[str, dict] = {}
         self.runs: list[FakeRun] = []
         # pr-build.yml's concurrency group with cancel-in-progress: a new dispatch for a candidate
@@ -241,6 +247,9 @@ class FakeGitHub:
         self.dispatches: list[dict[str, Any]] = []
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self.ci_policy: CIPolicy = always_pass
+        # The statuses a `not-built` run's report step posts in place of the in-scope defaults,
+        # by context: `build` and, for "see the scope check", `scope`; None posts no status for it.
+        self.not_built_statuses: dict[str, tuple[str, str] | None] = {}
         self.fail_next: dict[str, int] = {}
         self.lose_fast_forward_response = False
         # The review App's `merge eligibility` check runs by head SHA (REST-shaped records), and the
@@ -274,6 +283,7 @@ class FakeGitHub:
         author: str = "alice",
         start: str | None = None,
         labels: Sequence[str] = (),
+        head_ref: str | None = None,
     ) -> str:
         with self.lock:
             head = self.repo.commit_branch(
@@ -292,6 +302,9 @@ class FakeGitHub:
                 "author_login": author,
                 "state": "open",
                 "draft": False,
+                "head_ref": head_ref or f"pr-{number}",
+                # GitHub's mergeability against the base, as `bot_pull_requests` reports it.
+                "mergeable": "MERGEABLE",
             }
             self.labels.setdefault(number, set(labels))
             return head
@@ -398,22 +411,37 @@ class FakeGitHub:
                     # The `sandboxed-build` runner died before its report step: the finalizer posts this.
                     run.conclusion = "failure"
                     post("build", "failure", "sandboxed merge-group build did not complete")
+                elif run.verdict == "identity-cut-off":
+                    # "Resolve PR head" could not read the train identity: the report step posts this.
+                    run.conclusion = "failure"
+                    post("build", "failure", "build not run \u2014 tested H/B/T identity missing or invalid")
+                elif run.verdict == "not-built":
+                    # The report step says the candidate was never built (`not_built_statuses`).
+                    run.conclusion = "failure"
+                    policy.update(self.not_built_statuses)
                 elif run.verdict == "cancel":
                     run.conclusion = "cancelled"
                 elif run.verdict == "no-status":
                     run.conclusion = "failure"
-                if run.verdict in ("pass", "fail", "infrastructure", "scope-fail", "bump-guard-fail"):
-                    for context, (state, description) in policy.items():
-                        post(context, state, description)
+                if run.verdict in ("pass", "fail", "infrastructure", "scope-fail", "bump-guard-fail", "not-built"):
+                    for context, verdict in policy.items():
+                        if verdict is not None:
+                            post(context, *verdict)
                 completed.append(run)
             return completed
 
     def post_status(
-        self, sha: str, state: str, run_id: str | None, description: str = "", context: str = "build"
+        self,
+        sha: str,
+        state: str,
+        run_id: str | None,
+        description: str = "",
+        context: str = "build",
+        creator: str = "tauceti-live-ci",
     ) -> None:
         """A status from somewhere other than the candidate's own run (a stale callback, a PR build)."""
         with self.lock:
-            self.statuses[(sha, context)] = Status(state, description, "", self.clock(), run_id)
+            self.statuses[(sha, context)] = Status(state, description, "", self.clock(), run_id, creator)
 
     def cancel_runs(self, head_sha: str) -> None:
         with self.lock:
@@ -503,6 +531,7 @@ class FakeGitHub:
         batch_id: str,
         members: Sequence[int],
         repair_outputs_revs: Sequence[str] = (),
+        attested: bool = False,
     ) -> str:
         with self.lock:
             self._call("dispatch_candidate", head_sha, base_sha, batch_id)
@@ -533,7 +562,7 @@ class FakeGitHub:
             )
             self.runs.append(run)
             dispatch = {
-                "event_type": "tauceti-bors-staging",
+                "event_type": "tauceti-bors-attested" if attested else "tauceti-bors-staging",
                 "client_payload": {
                     "head_sha": head_sha,
                     "base_sha": base_sha,
@@ -595,6 +624,20 @@ class FakeGitHub:
             self._call("commit_status", sha, context)
             return self.statuses.get((sha, context))
 
+    def dispatch_main_integration(
+        self, repo: str, *, pr: int, head_sha: str, main_sha: str, source: str = "github", priority: str = "idle"
+    ) -> None:
+        """Records the request; a test posts the `main-integration` status itself (`post_status`)."""
+        with self.lock:
+            self._call("dispatch_main_integration", pr, head_sha, main_sha)
+            self.main_integration_requests.append((pr, head_sha, main_sha))
+            self.main_integration_options.append({"source": source, "priority": priority})
+
+    def main_integration_statuses(self, repo: str, heads) -> dict[str, Status | None]:
+        with self.lock:
+            self._call("main_integration_statuses", tuple(heads))
+            return {head: self.statuses.get((head, "main-integration")) for head in heads}
+
     def fast_forward_leased(self, repo: str, branch: str, expected_parent: str, tip: str) -> FastForwardResult:
         return self.fast_forward(repo, branch, expected_parent, tip)
 
@@ -628,7 +671,9 @@ class FakeGitHub:
         else:
             run_git(self.repo.origin, "update-ref", ref, sha)
 
-    def post_comment(self, repo: str, number: int, body: str, marker: str) -> str:
+    def post_comment(self, repo: str, number: int, body: str, marker: str, *, recovery_head: str | None = None) -> str:
+        if recovery_head is not None:
+            body = recovery_body(body, recovery_head)
         with self.lock:
             self._call("post_comment", number, marker)
             for comment in self.comments:
@@ -738,9 +783,7 @@ class FakeGitHub:
             paths = ()
         from tauceti_tools.self_tested import accepted, allowed_paths
 
-        local = accepted(
-            pull.labels, member=pull.author_login in getattr(self, "self_tested_members", set())
-        ) and allowed_paths(paths)
+        local = accepted(pull.labels) and allowed_paths(paths)
         from . import diff_guard
 
         exempt = pull.head_sha in getattr(self, "large_refactor_heads", set())
@@ -768,6 +811,29 @@ class FakeGitHub:
         if verdict is None:
             raise GitHubUnavailable("fake bump-guard inputs unavailable")
         return verdict
+
+    def bot_pull_requests(self, repo: str, app_slug: str) -> list[BotPullRequest]:
+        """The open PRs whose author is `<app_slug>[bot]`, newest first."""
+        with self.lock:
+            self._call("bot_pull_requests", app_slug)
+            login = f"{app_slug}[bot]"
+            return [
+                BotPullRequest(
+                    number=number,
+                    head_sha=pr["head_sha"],
+                    head_ref=pr.get("head_ref", f"pr-{number}"),
+                    head_repo=pr.get("head_repo", self.repository),
+                    base_ref=pr["base_ref"],
+                    author_login=pr["author_login"],
+                    author_bot=pr["author_login"].endswith("[bot]") and not pr.get("impostor"),
+                    draft=pr["draft"],
+                    labels=tuple(sorted(self.labels.get(number, set()))),
+                    mergeable=pr.get("mergeable", "MERGEABLE"),
+                    title=pr["title"],
+                )
+                for number, pr in sorted(self.prs.items(), reverse=True)
+                if pr["state"] == "open" and pr["author_login"] == login
+            ]
 
     def list_open_pull_requests(
         self, repo: str, *, review_app_id: int, admission=False, on_page=None
@@ -820,7 +886,8 @@ class ScriptedAgent:
     replayed mechanically onto the new tip; a member whose mechanical replay conflicts and has no
     resolution makes the agent give up (it releases the task with the given reason). Explanations are
     appended to the existing message, as the agent instruction requires; `omit_explanation` leaves
-    them off to exercise the controller's `explanation-required` rejection.
+    them off to exercise the controller's `explanation-required` rejection. `verified` reports, as a
+    worker does, that its own verification of the submitted tip passed (`local_verification`).
     """
 
     def __init__(
@@ -832,8 +899,10 @@ class ScriptedAgent:
         script: Script,
         *,
         omit_explanation: bool = False,
+        verified: bool = False,
     ) -> None:
         self.name = name
+        self.verified = verified
         self.login = login
         self.repo = repo
         self.workdir = Path(workdir)
@@ -861,9 +930,15 @@ class ScriptedAgent:
         tip = self.produce(task)
         if before_submit:
             before_submit(task)
-        result = controller.submit_task(task.task_id, task.claim_token, tip, worker_notes=f"{self.name} fixture run")
+        result = controller.submit_task(task.task_id, task.claim_token, tip, worker_notes=self.notes(tip))
         self.results.append(result)
         return result
+
+    def notes(self, tip: str) -> str:
+        """The worker notes a submission of `tip` carries."""
+        if not self.verified:
+            return f"{self.name} fixture run"
+        return json.dumps({"worker": self.name, "local_verification": {"tip": tip, "checks_passed": True}})
 
     def produce(self, task: Task) -> str:
         """Build the replacement chain in the agent's clone and push it to the task's submission ref."""

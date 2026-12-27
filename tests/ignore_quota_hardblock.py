@@ -5,6 +5,9 @@ Explicitly classified transient telemetry failures are covered by quota_outage_a
 Exhaustion, auth errors, malformed windows and missing snapshots must stay blocking.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import sys
 import time
 from pathlib import Path
@@ -150,7 +153,12 @@ case(
     True,
 )
 case(
-    "...without offering --auto-refresh, which codex does not have",
+    "...and offers its own opt-in on every platform, since codex keeps a file on macOS too",
+    "$TAUCETI_CODEX_AUTO_REFRESH=1" in resolve(None, codex_expired, agent="codex")[0],
+    True,
+)
+case(
+    "...not --auto-refresh, which renews only Claude",
     "--auto-refresh" in resolve(None, codex_expired, agent="codex")[0],
     False,
 )

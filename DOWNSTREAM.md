@@ -9,7 +9,7 @@ Each change is one commit with a test. Remove a change once upstream carries the
 | Change | Why | Files | Remove when |
 | --- | --- | --- | --- |
 | Spend Codex credits above a floor once a window is spent | The pacer reads only the plan's usage windows, so once a weekly window reaches 100% every Codex worker waits for its reset even with credits left (it waited two days with 59,005 credits). With `TAUCETI_CODEX_CREDIT_FLOOR` set (QPainleve: 20000 in each worker's `env`), a spent window the credits extend reads as over pace: `ignore_quota` workers run, paced workers still wait, and spending stops at the floor or when the overage limit is reached. Unset, behaviour is upstream's | `tauceti_worker/codex_credits.py`, `tauceti_worker/quota.py` (`_codex_from_payload`), `tests/quota_codex_credits.py`, `tests/run-all` | upstream's pacer accounts for Codex credits |
-| Use the q-painleve-lean TauCetiTools fork | The worker reads Tools' survey contract to decide which merge-queue recovery requests to act on. Upstream's contract trusts only Tau Ceti's automation, so the QPainleve sweep's requests (posted as `qpainleve-automation[bot]`) were ignored. The fork's `downstream` adds trusted logins from `TAUCETI_REBASE_AUTHORS` (QPainleve: `qpainleve-automation[bot]` in each worker's `env`). `[tool.uv] override-dependencies` resolves every `tauceti-tools` requirement, including `tauceti-review`'s, to the fork | `pyproject.toml` | the upstream Tools contract lets a downstream name its own sweep App |
+| Use the q-painleve-lean TauCetiTools fork | The worker reads Tools' survey contract to decide which merge-queue recovery requests to act on. Upstream's contract trusts only Tau Ceti's automation, so the QPainleve sweep's requests (posted as `qpainleve-automation[bot]`) were ignored. The fork's `downstream` adds trusted logins from `TAUCETI_REBASE_AUTHORS` (QPainleve: `qpainleve-automation[bot]` in each worker's `env`). `[tool.uv] override-dependencies` resolves every `tauceti-tools` requirement, including `tauceti-review`'s, to the fork at the same commit as QPainleve CI | `pyproject.toml`, `tauceti`, `.github/scripts/tools-pin.sh` | the upstream Tools contract lets a downstream name its own sweep App |
 | Read the live author claims before claiming a roadmap target | A free-choice author invents its own slug, so `claim.sh acquire` refuses only an identical one, and work without a PR yet shows up nowhere else. Several workers on one roadmap area then author the same target under different slugs: QPainleve #296 and #297, `sum-basemultiplicity-le-boundaryintersection` and `boundary-base-multiplicity-bound`, both acquired on 2026-11-23. The roadmap prompt now lists the live `author/<target-roadmap>/` claims (`claim.sh list --full`) before claiming, and treats a live claim on the same target under any wording as taken | `prompts/roadmap.md`, `prompts/v0/roadmap.md`, `tests/roadmap_claim_list.py`, `tests/run-all` | upstream's roadmap prompt or claim keys keep agents from authoring a target another agent holds under a different slug |
 | Aim roadmap PRs at ~1200–2000 lines | QPainleve's policy: its roadmap PRs stayed well below upstream's ~500–1200 (median 363 of the last 60 merged on 2026-11-23), so the target is raised. The prompt's next sentence still lets a shorter PR that closes a milestone beat a longer peripheral one. The guidance is under "Hard rules of the repo", which an `extra_roadmap_prompt` cannot override, so the number itself changes | `prompts/roadmap.md`, `prompts/v0/roadmap.md`, `tests/roadmap_pr_size.py`, `tests/run-all` | upstream lets a project set its roadmap PR size target in configuration |
 | Ask roadmap PRs for coherent units instead of "smaller-but-green" | QPainleve's policy: work should not be released in meaningless small pieces. With the ~1200–2000 line target, the 298 roadmap PRs merged from 2026-11-24 00:49 to 2026-11-25 02:00 still had a median of 276 added lines and none reached 1200. Upstream's "smaller-but-green beats bigger-but-broken" is replaced by "Avoid meaningless piecemeal PRs: open a PR for a coherent, substantial unit of work." The milestone sentence before it stays. It is under "Hard rules of the repo", which an `extra_roadmap_prompt` cannot override | `prompts/roadmap.md`, `prompts/v0/roadmap.md`, `tests/roadmap_pr_units.py`, `tests/roadmap_pr_size.py`, `tests/run-all` | upstream lets a project set its roadmap PR size guidance in configuration |
@@ -19,7 +19,7 @@ Each change is one commit with a test. Remove a change once upstream carries the
 
 ## Running
 
-The QPainleve fleet runs from this checkout's own environment (`uv sync --frozen`), with its own
+The QPainleve fleet runs from this checkout's own environment (`uv sync`), with its own
 runtime and state directories, so other fleets on the same login (each with its own checkout and
 `workers.toml`) are unaffected by it. `~/.local/bin/tauceti-qpainleve` sets:
 
@@ -39,9 +39,11 @@ git fetch upstream main
 git push origin upstream/main:main   # keep main a mirror of upstream
 git switch downstream
 git merge upstream/main              # never rebase or force-push downstream
+# Keep the Tools SHA in pyproject.toml and tauceti aligned with QPainleve/tauceti.toml.
+.github/scripts/tools-pin.sh apply
 tests/run-all -j 12
 git push origin downstream
-uv sync --frozen
+uv sync
 ```
 
 Then deploy as upstream's [rolling deploys](docs/workers.md#restarts-and-rolling-deploys) describe:

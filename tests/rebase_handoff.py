@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """A trusted head-bound request reaches only the tending worker, with bounded retries."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import importlib
 import sys
 import tempfile
@@ -115,11 +118,13 @@ def test_verified_progress_restores_budget_without_unbounded_retries():
             assert selected.attempts == 0 and selected.rebase_budget_key == epoch
             for _ in range(3):
                 counters.incr(epoch)
-            assert survey_mod.survey(cfg, gh, None, counters, deep=False).rebaseable.suppressed[0].attempts == 3
+            spent = survey_mod.survey(cfg, gh, None, counters, deep=False).rebaseable.actionable[0]
+            assert spent.attempts == 3 and spent.final_resolution  # an owned conflicting PR is closed
             # A new commit alone and a hold both leave that cap in place.
             raw["headRefOid"] = "b" * 40
             raw["statusCheckRollup"][0]["state"] = "FAILURE"
-            assert survey_mod.survey(cfg, gh, None, counters, deep=False).rebaseable.suppressed[0].attempts == 3
+            spent = survey_mod.survey(cfg, gh, None, counters, deep=False).rebaseable.actionable[0]
+            assert spent.attempts == 3 and spent.final_resolution
             raw["mergeable"] = "MERGEABLE"
             raw["statusCheckRollup"][0]["state"] = "SUCCESS"
             raw["labels"] = [{"name": "hold"}]

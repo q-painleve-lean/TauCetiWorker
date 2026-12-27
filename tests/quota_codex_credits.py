@@ -4,6 +4,9 @@ above TAUCETI_CODEX_CREDIT_FLOOR, so --ignore-quota runs and a paced worker stil
 floor, or at or below it, the window stays exhausted (a hard block).
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import os
 import sys
 from pathlib import Path
@@ -26,8 +29,16 @@ def case(name, got, want):
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": got {got!r}, want {want!r}"))
 
 
-def payload(used=100, *, allowed=True, limit_reached=False, has_credits=True, unlimited=False,
-            overage=False, balance="59004.9747765000"):
+def payload(
+    used=100,
+    *,
+    allowed=True,
+    limit_reached=False,
+    has_credits=True,
+    unlimited=False,
+    overage=False,
+    balance="59004.9747765000",
+):
     # The shape the endpoint returned for a pro account whose weekly window was spent.
     return {
         "plan_type": "pro",
@@ -37,8 +48,12 @@ def payload(used=100, *, allowed=True, limit_reached=False, has_credits=True, un
             "primary_window": {"used_percent": used, "limit_window_seconds": WEEK, "reset_after_seconds": 167438},
             "secondary_window": None,
         },
-        "credits": {"has_credits": has_credits, "unlimited": unlimited, "overage_limit_reached": overage,
-                    "balance": balance},
+        "credits": {
+            "has_credits": has_credits,
+            "unlimited": unlimited,
+            "overage_limit_reached": overage,
+            "balance": balance,
+        },
     }
 
 
@@ -57,8 +72,11 @@ def with_floor(value):
 try:
     with_floor("20000")
     case("credits above the floor: over pace, not available", status(payload()), (["over-pace"], False, "over-pace"))
-    case("the plan's own limit reached does not stop credit spending",
-         status(payload(allowed=False, limit_reached=True)), (["over-pace"], False, "over-pace"))
+    case(
+        "the plan's own limit reached does not stop credit spending",
+        status(payload(allowed=False, limit_reached=True)),
+        (["over-pace"], False, "over-pace"),
+    )
     case("unlimited credits", status(payload(unlimited=True, has_credits=False, balance=None))[2], "over-pace")
     case("a window with headroom is untouched", status(payload(used=10))[0], ["under-pace"])
 

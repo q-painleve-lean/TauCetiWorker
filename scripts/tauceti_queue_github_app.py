@@ -34,7 +34,7 @@ PERMISSIONS = {
     "actions": "write",
     "workflows": "write",
     "metadata": "read",
-    # Organization permission: admission reads the self-tested team's membership itself.
+    # Organization: lists the reviewers team for admission_signers (decision 397).
     "members": "read",
 }
 EVENTS = [

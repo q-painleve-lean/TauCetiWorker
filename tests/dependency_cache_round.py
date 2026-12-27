@@ -9,6 +9,9 @@ dependency-cache-get.py) and hands its Lake settings to the agent; if the fetch 
 does not start. Every round's prompt also says never to build TauCeti from source.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import sys
@@ -21,12 +24,17 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 from tauceti_worker import agents
 
-UPSTREAMS = json.dumps([
-    {"repo": "leanprover-community/mathlib4", "package": "mathlib", "update": False},
-    {"repo": "TauCetiProject/TauCeti", "package": "TauCeti",
-     "cache_artifact_url": "https://cache.taucetiproject.org/artifacts",
-     "cache_revision_url": "https://cache.taucetiproject.org/revisions"},
-])
+UPSTREAMS = json.dumps(
+    [
+        {"repo": "leanprover-community/mathlib4", "package": "mathlib", "update": False},
+        {
+            "repo": "TauCetiProject/TauCeti",
+            "package": "TauCeti",
+            "cache_artifact_url": "https://cache.taucetiproject.org/artifacts",
+            "cache_revision_url": "https://cache.taucetiproject.org/revisions",
+        },
+    ]
+)
 
 
 class StopLaunch(Exception):
@@ -55,8 +63,10 @@ class DependencyCache(unittest.TestCase):
 
     def test_runs_the_ci_script_and_hands_its_settings_to_the_round(self):
         cache = str(self.root / ".lake/cache")
-        calls, env = self.fetch_with([f"LAKE_CACHE_DIR={cache}", "LAKE_ARTIFACT_CACHE=true", "LAKE_RESTORE_ARTIFACTS=true"])
-        (command, _), = calls
+        calls, env = self.fetch_with(
+            [f"LAKE_CACHE_DIR={cache}", "LAKE_ARTIFACT_CACHE=true", "LAKE_RESTORE_ARTIFACTS=true"]
+        )
+        ((command, _),) = calls
         self.assertEqual(command[:2], ["view", "python3"])
         self.assertTrue(command[2].endswith("scripts/dependency-cache-get.py"))
         self.assertTrue(Path(command[2]).is_file())
@@ -74,7 +84,10 @@ class DependencyCache(unittest.TestCase):
     def test_no_upstream_cache_changes_nothing(self):
         calls = []
         env = {}
-        with patch.dict(os.environ, {"TAUCETI_UPSTREAMS": "[]"}), patch.object(agents, "_cache_fetch", lambda *a: calls.append(a) or 0):
+        with (
+            patch.dict(os.environ, {"TAUCETI_UPSTREAMS": "[]"}),
+            patch.object(agents, "_cache_fetch", lambda *a: calls.append(a) or 0),
+        ):
             agents._fetch_dependency_caches(self.root, env, self.root / "logs")
         self.assertEqual((calls, env), ([], {}))
 

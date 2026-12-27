@@ -7,11 +7,17 @@ their repository-id mapping and `batch_id` query, webhook signature verification
 deduplication, routing of comments to command execution and of every event to the controller,
 bearer authentication of the worker and admin endpoints with its login cache (persisted across
 restarts, revalidated in the background, revocable), the controller
-error mapping (403, 404, 400, 500), the urgent-lane request validation and the emergency endpoints.
+error mapping (403, 404, 400, 500), the urgent-lane request validation and the emergency endpoints,
+and a client that hangs up before its reply logging one line rather than a traceback.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
+import contextlib
 import dataclasses
 import http.client
+import io
 import json
 import sys
 import unittest
@@ -100,8 +106,8 @@ class FakeController(FakeSource):
             retained_ref="refs/x",
         )
 
-    def release_task(self, task_id, claim_token, reason, error=""):
-        self.calls.append(("release_task", task_id, claim_token, reason, error))
+    def release_task(self, task_id, claim_token, reason, error="", **kwargs):
+        self.calls.append(("release_task", task_id, claim_token, reason, error, *kwargs.items()))
 
     def retry_ci(self, repo, actor, *, request_id=None):
         self.calls.append(("retry_ci", repo, actor) if request_id is None else ("retry_ci", repo, actor, request_id))
@@ -130,6 +136,10 @@ class FakeController(FakeSource):
     def request_emergency(self, repo, pr, actor, *, surface, reason=""):
         self.calls.append(("request_emergency", repo, pr, actor, surface, reason))
         return {"accepted": True, "reason": "accepted", "behind": None}
+
+    def record_seeded_outputs(self, batch_id, revision, operator, *, toolchain="", artifacts=0, note=""):
+        self.calls.append(("record_seeded_outputs", batch_id, revision, operator, toolchain, artifacts, note))
+        return {"seeded": True, "batch_id": batch_id, "revision": revision, "operator": operator}
 
     def cancel_emergency(self, repo, pr, actor, *, surface):
         self.calls.append(("cancel_emergency", repo, pr, actor, surface))
@@ -237,6 +247,53 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/health")[0], 200)
         self.assertEqual(self.request("GET", "/nope")[0], 404)
         self.assertEqual(self.request("POST", "/nope", {})[0], 404)
+
+    def test_the_bors_hostname_says_bors_is_retired_and_points_to_the_live_views(self):
+        def fetch(method, path):
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            connection.request(method, path)
+            response = connection.getresponse()
+            result = (response.status, dict(response.getheaders()), response.read())
+            connection.close()
+            return result
+
+        for path in ("/", "/repositories/1", "/repositories/1/"):
+            status, headers, body = fetch("GET", path)
+            self.assertEqual((status, headers["Content-Type"]), (200, "text/html; charset=utf-8"), path)
+            self.assertIn(b"Bors is retired", body)
+            self.assertIn(b"<code>gerat r+</code>", body)
+            self.assertIn(server.LIVE_QUEUE_URL.encode(), body)
+        status, headers, body = fetch("HEAD", "/")
+        self.assertEqual((status, body), (200, b""))
+        status, headers, _ = fetch("GET", "/batches/1453")
+        self.assertEqual((status, headers["Location"]), (302, "https://taucetiproject.org/ci/#queue?batch=1453"))
+        self.assertEqual(fetch("GET", "/batches/x")[0], 404)
+        self.assertEqual(fetch("GET", "/repositories/1/other")[0], 404)
+        # The feeds keep their JSON and gain only a help link.
+        for path in ("/repositories/1/active-batches?base=main", "/repositories/1/candidates?base=main"):
+            status, headers, body = fetch("GET", path)
+            self.assertEqual((status, headers["Link"]), (200, server.FEED_HELP_LINK), path)
+            self.assertIsInstance(json.loads(body), dict)
+
+    def test_a_client_that_hangs_up_is_one_log_line_not_a_traceback(self):
+        for error in (BrokenPipeError(32, "Broken pipe"), ConnectionResetError(104, "Connection reset by peer")):
+            stderr = io.StringIO()
+            with self.assertLogs("tauceti_queue.server", "INFO") as logs, contextlib.redirect_stderr(stderr):
+                try:
+                    raise error
+                except OSError:
+                    self.server.handle_error(None, ("127.0.0.1", 5))
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn(type(error).__name__, logs.output[0])
+            self.assertNotIn("Traceback", logs.output[0])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            try:
+                raise RuntimeError("a real failure")
+            except RuntimeError:
+                self.server.handle_error(None, ("127.0.0.1", 5))
+        self.assertIn("Traceback", stderr.getvalue())
 
     def test_status(self):
         status, body = self.request("GET", "/status")
@@ -478,6 +535,17 @@ class ServerTest(unittest.TestCase):
             204,
         )
         self.assertEqual(self.controller.calls[-1], ("release_task", 17, "t1", "inference_unavailable", "429"))
+        note = {"attestation": {"tip": "c" * 40}}
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/tasks/17/release",
+                {"claim_token": "t1", "reason": "prepared_clean", "error": "", "notes": note},
+                self.bearer("ghp_worker"),
+            )[0],
+            204,
+        )
+        self.assertEqual(self.controller.calls[-1], ("release_task", 17, "t1", "prepared_clean", "", ("notes", note)))
         self.assertEqual(
             self.request(
                 "POST", "/tasks/inference", {"worker": "w1", "ok": False, "error": "credits"}, self.bearer("ghp_worker")
@@ -580,6 +648,11 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("batch_cap", reply["error"])
         self.assertEqual(applied, [], "nothing is applied when any key is unknown")
+        # A retired setting is not unknown: it reaches the controller, which ignores it.
+        self.controller.retired_settings = frozenset({"base_cache_alert_seconds"})
+        status, _ = self.request("POST", "/admin/settings", {"base_cache_alert_seconds": 60}, self.bearer("ghp_kim"))
+        self.assertEqual(status, 200)
+        self.assertEqual(applied, [("base_cache_alert_seconds", 60, "kim-em")])
 
     def test_admin_endpoints(self):
         self.assertEqual(self.request("POST", "/admin/settings", {"insertion_age_window": 8})[0], 401)
@@ -635,6 +708,24 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual((status, reply["cancelled"]), (200, True))
         self.assertEqual(self.controller.calls[-1], ("cancel_emergency", TAUCETI, 42, "kim-em", "endpoint"))
+
+    def test_seed_outputs_needs_an_admin_and_records_the_login(self):
+        body = {"batch_id": 1492, "revision": "5" * 40, "toolchain": "leanprover/lean4:v4.37.0-rc1", "artifacts": 3}
+        self.assertEqual(self.request("POST", "/admin/seed-outputs", body)[0], 401)
+        self.assertEqual(self.request("POST", "/admin/seed-outputs", body, self.bearer("ghp_worker"))[0], 403)
+        for bad in ({"batch_id": "1492"}, {"batch_id": True}, {"batch_id": 0}, {"revision": 5}, {"artifacts": "3"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(
+                    self.request("POST", "/admin/seed-outputs", dict(body, **bad), self.bearer("ghp_kim"))[0], 400
+                )
+        status, reply = self.request(
+            "POST", "/admin/seed-outputs", dict(body, note="bump lead"), self.bearer("ghp_kim")
+        )
+        self.assertEqual((status, reply["seeded"], reply["operator"]), (200, True, "kim-em"))
+        self.assertEqual(
+            self.controller.calls[-1],
+            ("record_seeded_outputs", 1492, "5" * 40, "kim-em", "leanprover/lean4:v4.37.0-rc1", 3, "bump lead"),
+        )
 
     def test_import_bors_and_reconcile_approvals_endpoints(self):
         feed = {"schema": "tauceti-bors.observation/v1", "repo": TAUCETI, "batches": []}

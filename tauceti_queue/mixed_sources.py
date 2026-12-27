@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import re
 import threading
 import time
 
-from . import chain
+from tauceti_tools.forge import ForgeError
+
+from . import chain, commands
 from .admission_state import AdmissionState
 from .controller import ControllerError
 from .mixed_identity import SourceNumber, source_record
+from .signers import evaluated_listing
 from .store import dumps, loads
+
+log = logging.getLogger(__name__)
 
 
 class SourcePorts:
@@ -50,6 +57,13 @@ class SourcePorts:
     def close_pr(self, repo, number, *args, **kwargs):
         port, name, native = self._pull(repo, number)
         return port.close_pr(name, native, *args, **kwargs)
+
+    def post_source_status(self, repo, number, sha, **kwargs):
+        """A commit status on a Forgejo PR's head; GitHub statuses are posted by its own CI."""
+        if not isinstance(number, SourceNumber):
+            raise ValueError("source statuses are posted on Forgejo only")
+        port, name, _native = self._pull(repo, number)
+        return port.post_source_status(name, sha, **kwargs)
 
     def ensure_label(self, repo, *args, **kwargs):
         if repo == self.registry.profile.forgejo.repository.key:
@@ -122,6 +136,81 @@ RECENT_MARGIN_SECONDS = 120
 COMMENT_FEED_PAGES = 200  # the most pages of the comment feed one pass reads
 
 
+def queue_command(body):
+    """Whether a Forgejo comment spells a queue command (`gerat ...` or `bors ...`); a review
+    scoreboard never does."""
+    from runner import admission_policy as policy
+
+    if policy.SCOREBOARD_MARKER in (body or ""):
+        return False
+    return bool(commands.parse(body))
+
+
+class ForgejoCommandPort:
+    """The adapter `commands.run_comment` uses for one Forgejo comment: the queue's source ports
+    for reads and replies, and the commenter's own Forgejo repository permission, looked up by the
+    account ID the comment carries (never by a GitHub login of the same name). `write`, `admin`
+    and `owner` may run reviewer commands; `admin` and `owner` count as a repository admin."""
+
+    def __init__(self, source, native, repository, login, actor_id):
+        self.source, self.native, self.repository = source, native, repository
+        self.login, self.actor_id = login, actor_id
+        self._permission = None
+        self._pulls = {}
+
+    def permission(self, login):
+        if login != self.login:
+            return "none"
+        if self._permission is None:
+            self._permission = self.native.repository_permission(login, self.repository, actor_id=self.actor_id)
+        return self._permission
+
+    def reviewer(self, login, repo=None):
+        return self.permission(login) in {"write", "admin", "owner"}
+
+    def repository_admin(self, login, repo=None):
+        return self.permission(login) in {"admin", "owner"}
+
+    def fetch_pr(self, repo, number):
+        """Read once per comment: `prepare` reads it before any effect, and the command uses that read."""
+        key = (repo, int(number))
+        if key not in self._pulls:
+            self._pulls[key] = self.source.fetch_pr(repo, number)
+        return self._pulls[key]
+
+    def prepare(self, repo, number):
+        """Every read a command can need before its first effect, so a failed read is retried before
+        anything has happened: the live PR and the commenter's permission."""
+        self.fetch_pr(repo, number)
+        self.permission(self.login)
+
+    def pr_merge_base(self, repo, number, head):
+        return self.source.pr_merge_base(repo, number, head)
+
+    def post_comment(self, repo, number, body, marker):
+        return self.source.post_comment(repo, number, body, marker)
+
+
+def self_tested_command(body):
+    """True for a `self-tested` request, False for `-self-tested`, None for neither.
+
+    Read as TauCeti's GitHub labels-from-comments workflow reads it: a command is a whole,
+    unindented line (trailing whitespace ignored, case-sensitive), and the last one wins. An
+    automated review scoreboard is never a command."""
+    from runner import admission_policy as policy
+
+    if policy.SCOREBOARD_MARKER in (body or ""):
+        return None
+    found = None
+    for raw in re.split(r"\r?\n", body or ""):
+        line = raw.rstrip()
+        if line == "self-tested":
+            found = True
+        elif line == "-self-tested":
+            found = False
+    return found
+
+
 class NativePoller:
     """Direct native discovery with the existing due/dirty intake ledger."""
 
@@ -138,6 +227,7 @@ class NativePoller:
         self._lock = threading.Lock()
         self.stopping = threading.Event()
         self._discovery_at = 0
+        self._listing = None  # the signer listing every standing evaluation was last checked against
         # Between full listings, the PRs Forgejo says changed since the newest update time seen
         # (its own clock, less a margin) are listed every pass (`forgejo_recent_listing`).
         self._recent_at = 0
@@ -180,6 +270,12 @@ class NativePoller:
         # can see, and comment edits from the feed, are noticed within a pass.
         recheck = self.controller.setting("forgejo_recheck_seconds") if details.get("recheck_seconds") else 0
         self.state.observe(pull.number, pull.head_sha, version, recheck_after=recheck)
+        if isinstance(details.get("labels"), list):
+            self.controller.observe_labels(self.registry.number(pull.number), details["labels"])
+        if self.registry.mode == "admit":
+            from . import forgejo_pr_build
+
+            forgejo_pr_build.observe(self.controller, pull)
 
     def _reevaluate(self, work, *, urgent=False):
         """Evaluate a PR again for evidence its listed facts do not show, keeping those facts:
@@ -201,9 +297,19 @@ class NativePoller:
         rows, newest, complete = registry.native.list_recent_comments(
             registry.profile.forgejo.repository.name, since=since, max_pages=COMMENT_FEED_PAGES
         )
-        dirtied = set()
+        dirtied, requests, queue_commands = set(), [], []
+        read_commands = controller.setting("forgejo_commands_enabled")
         for number, row in rows:
             body = row.get("body") or ""
+            command = self_tested_command(body)
+            # Only a newly posted comment is a request, as on GitHub: one created in this window and
+            # never edited (the feed shows only the current body, so an edit could have added it).
+            created = _forge_time(row.get("created_at"))
+            fresh = created >= since and _forge_time(row.get("updated_at")) <= created
+            if command is not None and fresh:
+                requests.append((created, row["id"], number, row, command))
+            if read_commands and fresh and queue_command(body):
+                queue_commands.append((created, row["id"], number, row))
             key = (row["id"], row.get("updated_at"), hashlib.sha256(body.encode()).hexdigest())
             if key in self._comments_seen:
                 continue
@@ -218,6 +324,10 @@ class NativePoller:
                 self._reevaluate(work)
                 dirtied.add(number)
         summary["comment_feed"] = {"read": len(rows), "dirtied": len(dirtied)}
+        if requests:
+            summary["comment_feed"]["self_tested_requests"] = self._enqueue_self_tested(requests)
+        if queue_commands:
+            summary["comment_feed"]["queue_commands"] = self._enqueue_queue_commands(queue_commands)
         if not complete:
             # Unread pages may hold older edits: keep the position (rechecks stay the backstop).
             summary["errors"].append("comment feed: more than one bounded read")
@@ -230,6 +340,94 @@ class NativePoller:
             self._comments_seen = {k: v for k, v in self._comments_seen.items() if v >= self._comments_since}
         if dirtied:
             self.wake()
+
+    def _enqueue_queue_commands(self, found):
+        """Queue each `gerat`/`bors` command comment on a Forgejo PR once, in posting order
+        (`forgejo_commands_enabled`, decision 263). The outbox key is the comment, so a comment read
+        again (the feed margin, a restart) or edited later never runs twice; the entry runs the
+        comment through `commands.run_comment` exactly as a GitHub comment is run, with the commenter's
+        Forgejo repository permission (`ForgejoCommandPort`). The queue's own account is ignored."""
+        registry, controller = self.registry, self.controller
+        if registry.mode != "admit":
+            return 0
+        publisher = registry.profile.publisher
+        queued = 0
+        with controller._lock, controller.store.transaction():
+            for created, comment_id, number, row in sorted(found, key=lambda r: (r[0], r[1])):
+                user = row.get("user") or {}
+                author, login = user.get("id"), user.get("login")
+                if type(author) is not int or author < 1 or not isinstance(login, str) or not login:
+                    continue
+                if author == publisher:
+                    continue
+                key = f"queue-command:{registry.profile.forgejo.repository.key}:{comment_id}"
+                if controller.store.row("outbox", {"key": key}) is not None:
+                    continue
+                controller._enqueue(
+                    "queue_command",
+                    key,
+                    {
+                        "number": registry.number(number),
+                        "comment_id": comment_id,
+                        "author_id": author,
+                        "author_login": login,
+                        "body": row.get("body") or "",
+                        "created_at": row.get("created_at") or "",
+                        "comment_url": row.get("html_url") or "",
+                        "order": [created, comment_id],
+                        "performed_key": (
+                            f"state:queue_command_performed:{registry.profile.forgejo.repository.key}:{number}"
+                        ),
+                    },
+                )
+                queued += 1
+        if queued:
+            controller._wake.set()
+        return queued
+
+    def _enqueue_self_tested(self, requests):
+        """Publish each `self-tested` or `-self-tested` comment request once, in posting order.
+
+        A contributor fleet's Forgejo account has no write on the pull-requests unit, so it cannot
+        label even its own PR; its author asks in a comment instead, as on GitHub, and the queue's
+        publisher applies the label. Whether the commenter is the PR's author, and for a request
+        whether the PR is open, is checked against the live PR when the entry is performed. The
+        outbox key is the comment, so a comment read again (the feed margin, a restart) or edited
+        later is never a second request. Each commenter's newest request per PR is recorded too, so
+        an older entry performed later (a retry, or a comment the feed found late) is superseded."""
+        registry, controller = self.registry, self.controller
+        if registry.mode != "admit":
+            return 0  # observation never publishes
+        queued = 0
+        with controller._lock, controller.store.transaction():
+            for created, comment_id, number, row, add in sorted(requests, key=lambda r: (r[0], r[1])):
+                author = (row.get("user") or {}).get("id")
+                if type(author) is not int or author < 1:
+                    continue
+                key = f"self-tested-request:{registry.profile.forgejo.repository.key}:{comment_id}"
+                if controller.store.row("outbox", {"key": key}) is not None:
+                    continue
+                order = [created, comment_id]
+                # Per commenter: only the author's requests apply, and another's never supersedes them.
+                newest_key = f"state:self_tested_request:{registry.profile.forgejo.repository.key}:{number}:{author}"
+                if order > controller.store.get_setting(newest_key, [0, 0]):
+                    controller.store.set_setting(newest_key, order, "native queue policy", controller.clock())
+                controller._enqueue(
+                    "self_tested_request",
+                    key,
+                    {
+                        "number": registry.number(number),
+                        "comment_id": comment_id,
+                        "author_id": author,
+                        "add": add,
+                        "order": order,
+                        "newest_key": newest_key,
+                    },
+                )
+                queued += 1
+        if queued:
+            controller._wake.set()
+        return queued
 
     def request_discovery(self):
         self._serial += 1
@@ -252,6 +450,25 @@ class NativePoller:
             self.controller.store.update("admission_work", {"id": row["id"]}, observed_version=row["observed_version"])
         self.request_discovery()
 
+    def _signers_changed(self):
+        """Evaluates again what another signer listing decided, live acceptances first; until then
+        `is_current` holds them. Waits for a usable listing, so an outage re-evaluates nothing."""
+        signers = self.registry.native.admission_policy.signers
+        listing = signers.digest()
+        if listing == self._listing or not signers.listed():
+            return
+        with self.controller._lock, self.controller.store.transaction():
+            for row in self.controller.store.rows("admission_work", {"repository": self.state.repository}):
+                if (
+                    row["generation"] != row["evaluated_generation"]
+                    or row["disposition"] == "closed"
+                    or signers.stands(evaluated_listing(row))
+                ):
+                    continue
+                current = self.controller._input_for(self.registry.number(row["number"]))
+                self._reevaluate(row, urgent=bool(current and current["state"] in {"waiting", "reserved"}))
+        self._listing = listing
+
     def is_current(self, number, head):
         work = self.state.get(int(number))
         decision = loads(work["decision"], {}) if work else {}
@@ -261,6 +478,7 @@ class NativePoller:
             and work["generation"] == work["evaluated_generation"]
             and decision.get("review_safe")
             and head not in decision.get("recovery_heads", ())
+            and self.registry.native.admission_policy.signers.stands(evaluated_listing(work))
         )
 
     def invalidate(self, number, **kwargs):
@@ -399,6 +617,7 @@ class NativePoller:
             "approved": 0,
             "errors": [],
         }
+        self._signers_changed()
         if controller.clock() >= self._discovery_at:
             serial = self._serial
             try:
@@ -474,6 +693,8 @@ class NativePoller:
                 self.state.defer(work, retry, type(error).__name__)
             if time.monotonic() - started >= registry.poll_seconds:
                 break
+        # Every PR waits while the signers cannot be listed: say so, with the cause, not only per PR.
+        summary["signers"] = registry.native.admission_policy.signers.status()
         self.last_summary = summary
         controller.store.set_setting("state:forgejo_observation", summary, "native queue policy", controller.clock())
         if summary["evaluated"]:
@@ -652,6 +873,26 @@ class MixedSources:
         paths = chain.git(self.clone, "diff", "--name-only", "-z", "--no-renames", base, tip, "--").split("\0")
         return all(not path or path.startswith(policy.prefix) or path in policy.allow_files for path in paths)
 
+    def outside_policy(self, path):
+        """Whether `path` is outside the native path policy (always False without a path policy)."""
+        policy = self.native.admission_policy
+        if not hasattr(policy, "prefix"):
+            return False
+        return bool(path) and not path.startswith(policy.prefix) and path not in policy.allow_files
+
+    def restricted_paths(self, base, tip):
+        """The paths `base..tip` changes outside the native path policy, sorted."""
+        paths = chain.git(self.clone, "diff", "--name-only", "-z", "--no-renames", base, tip, "--").split("\0")
+        return sorted({path for path in paths if self.outside_policy(path)})
+
+    def scope_violations(self, base, tip, grants):
+        """`scope_grants.violations` of `base..tip` under the native path policy."""
+        from . import scope_grants
+
+        if not hasattr(self.native.admission_policy, "prefix"):
+            return []
+        return scope_grants.violations(self.clone, base, tip, outside=self.outside_policy, grants=grants)
+
     def check_native(self, number=None):
         if self.mode != "admit":
             raise ControllerError("forgejo-inert", "native admission/publication is not enabled")
@@ -659,12 +900,27 @@ class MixedSources:
             raise ControllerError("unknown-source", str(number))
 
     def fetch_head(self, number, head):
+        """Bring a Forgejo PR head into the clone: by its pull ref, then from the head repository's
+        branch while the API reports `head` as the PR's head, then by commit ID.
+
+        Forgejo's pull refs can be missing or stale (TauCeti decision 245), and a fork PR's head is
+        then only on the fork's branch. Whichever way it arrives, only the exact commit counts."""
         self.check_native(number)
+        repository = self.profile.forgejo.repository.name
+        ref = "refs/tauceti-queue/pulls/" + number.ref_key
         if not chain.object_exists(self.clone, head):
-            ref = "refs/tauceti-queue/pulls/" + number.ref_key
-            self.native.fetch_refs(self.profile.forgejo.repository.name, [f"+refs/pull/{int(number)}/head:{ref}"])
+            try:
+                self.native.fetch_refs(repository, [f"+refs/pull/{int(number)}/head:{ref}"])
+            except ForgeError:
+                pass  # a fork PR can lack its pull ref; its head branch and commit are tried below
+        fetch_pull_head = getattr(self.native, "fetch_pull_head", None)
+        if callable(fetch_pull_head) and not chain.object_exists(self.clone, head):
+            try:
+                fetch_pull_head(repository, int(number), head, ref)
+            except (ForgeError, ValueError) as error:
+                log.warning("fetch of Forgejo PR %s head %s from its branch failed: %s", int(number), head, error)
         if not chain.object_exists(self.clone, head):
-            self.native.fetch_refs(self.profile.forgejo.repository.name, [head])
+            self.native.fetch_refs(repository, [head])
         return chain.object_exists(self.clone, head)
 
     def check_github(self):
@@ -685,6 +941,9 @@ class MixedSources:
 
     def connect(self, controller, github_poller):
         self.controller = controller
+        policy = getattr(self.native, "admission_policy", None)
+        if policy is not None and hasattr(type(policy), "require_build"):
+            policy.require_build = lambda: bool(controller.setting("forgejo_admission_requires_build"))
         self.check_github()
         self.poller = NativePoller(self, controller)
         if self.mode == "admit":

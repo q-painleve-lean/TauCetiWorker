@@ -10,6 +10,9 @@ of work." The guidance sits under "Hard rules of the repo", which an operator's 
 cannot override. Default workers render prompts/v0, so both variants are checked.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import sys
 import unittest
 from pathlib import Path
@@ -24,7 +27,8 @@ class CoherentUnits(unittest.TestCase):
                 text = (ROOT / name).read_text()
                 self.assertNotIn("smaller-but-green", text)
                 self.assertEqual(
-                    text.count("Avoid meaningless piecemeal PRs: open a PR for a coherent, substantial unit of work."), 1
+                    text.count("Avoid meaningless piecemeal PRs: open a PR for a coherent, substantial unit of work."),
+                    1,
                 )
                 self.assertIn("A shorter PR that closes a milestone beats a longer peripheral one.", text)
 

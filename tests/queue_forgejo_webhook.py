@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Native signatures, repository binding, durable invalidation and redelivery."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import hashlib
 import hmac
 import json
@@ -18,6 +21,7 @@ from queue_ci_requests import policy
 from tauceti_queue.admission import AdmissionPolicy, AdmissionPoller
 from tauceti_queue.fakes import make_controller
 from tauceti_queue.forgejo_webhook import ForgejoWebhookReceiver
+from tauceti_queue.signers import Signers
 
 
 class Webhooks(unittest.TestCase):
@@ -31,7 +35,7 @@ class Webhooks(unittest.TestCase):
             self.controller,
             adapter,
             "team/Math",
-            AdmissionPolicy(rubrics=("proof",), prefix="Math/", allow_files=()),
+            AdmissionPolicy(rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()),
             clock=clock,
         )
         self.source = policy().source

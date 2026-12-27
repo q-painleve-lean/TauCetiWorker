@@ -14,7 +14,10 @@ points keep working.
 
 The worker pins `TAUCETI_VERIFY_BASE` from the existing canonical-main checkout preparation,
 `TAUCETI_VERIFY_POLICY` from surveyed labels/branch and `TAUCETI_VERIFY_STATE` to worker state. Standalone invocations resolve canonical main
-from local Git refs only. No scope or verification step requests GitHub data or fetches refs.
+from local Git refs only. Without `--base`, a checkout rebased (or merged) past the pin, so that HEAD's
+merge base with the live `origin/<TAUCETI_BASE_BRANCH>` descends from it, is scoped against that merge
+base by both `tauceti-verify` and `tauceti-local-checks`: against the pin, the diff would hold everything
+main landed since the round started and fail the PR size guard. No scope or verification step requests GitHub data or fetches refs.
 The shared offline Python scope calculation is re-exported by `verification_scope.py`: merge-base
 diff, both rename ends, staged/dirty/deleted/untracked sources, ignored sources under TauCeti,
 full CI requirements for broad policy/pins/deletions/unrepresentable modules, and unknown scope on missing
@@ -22,12 +25,105 @@ history. Missing canonical main fails closed with an incomplete receipt: there i
 bind evidence to. Unknown lint scope remains incomplete instead of silently establishing lint evidence.
 A stage-only build or audit does not claim the skipped requested lint succeeded.
 
-All stages run the whole-library `lake build --iofail`, fast changed-file axiom diagnostics,
+A verification stops itself two minutes before the agent's shell budget (`BASH_MAX_TIMEOUT_MS`,
+one hour by default) would kill it, or after `TAUCETI_VERIFY_DEADLINE_S` seconds when that is set.
+It records the phase it reached as incomplete with reason `deadline` instead of being killed with
+nothing recorded. Outputs already built are kept, so rerunning the verify continues the build.
+The default prompts' shared checks (`tauceti-local-checks verify`, `verification_resources.verify_shared`)
+stop at the same deadline: they interrupt the checks' process group, print the summary and exit 124
+with `local-checks: exit 124 (incomplete; rerun to continue)`. A rerun continues Lake's build.
+
+All stages run the whole-library `lake build --iofail` (or the lazy build below), fast changed-file axiom diagnostics,
 module-system, source style lint, changed-module environment/documentation lint, and the shim ratchet.
 A stage-only call runs that stage; it does not assert that prerequisites or other stages passed.
+
+A worker round installs TauCeti's published outputs for its HEAD and for main as they were when it
+started, and records both commits in `TAUCETI_PR_CACHE_PREPARED`. An agent that rebases onto a newer
+main would otherwise build against the old base's outputs and recompile every module main changed
+in between, often past the deadline below. So before the build, when `TAUCETI_PR_CACHE_INSTALLED=1`
+and the checkout's merge base, with the verify base or with the base branch's live ref (the worker
+pins `TAUCETI_VERIFY_BASE` to main as the round started), is neither recorded commit nor an
+ancestor of one, verify runs the
+worker's own cache preparation again for the checkout as it now stands (the host's shared maps and
+archives, and Lake's fetch only for what the host lacks). It records the outcome as the build
+phase's `cache_refresh`, and the newer base in `round-cache-refresh.json` under the verification
+state, so later verifies of the same round skip it. With less than 15 minutes left before the
+deadline, or if the preparation fails or installs nothing, the build runs without it.
+`tauceti-local-checks verify`, which agents run when the verify helper is off, does the same before
+its checks start (merge bases with `--base`, else `TAUCETI_VERIFY_BASE`, and with the live ref),
+prints the outcome in its summary, and shares the marker, so a round prepares a newer base once
+whichever command it runs. It skips the step where `TAUCETI_VERIFY_STATE` is unset or the worker's
+package is not importable (a Bubble round without the helper).
+
+## Lazy build
+
+`tauceti verify --lazy-build` (or `TAUCETI_VERIFY_LAZY_BUILD=1`) is for a contributor on one machine
+who has not downloaded TauCeti's outputs: the build phase fetches only the cache map, then builds the
+changed modules and every module that transitively imports them, and Lake downloads the artifacts of
+their import closure as the build asks. The sequence is
+`lake cache get --service tauceti-public --repo TauCetiProject/TauCeti --mappings-only --max-revs=N`
+(`N` is `LAKE_CACHE_MAX_REVS`, default 100, the walk back from `HEAD` that the eager fetch uses), then
+`lake build --iofail +TauCeti.A +TauCeti.B ...`. The service is defined for Lake as in
+TauCeti's CI, in `LAKE_CONFIG` or `~/.lake/config.toml`:
+
+```toml
+[[cache.service]]
+name = "tauceti-public"
+kind = "s3"
+artifactEndpoint = "https://cache.taucetiproject.org/artifacts"
+revisionEndpoint = "https://cache.taucetiproject.org/revisions"
+```
+
+The set checks what the whole-library build checks. A module that the change neither edits nor
+transitively imports an edit of has the same source and imported outputs as at the merge base, so
+its trace matches the published map and the whole-library build restores it without running Lean;
+what that build compiles is the changed modules and their importers, which is the set above (Lake's
+early cutoff narrows both identically). The changed modules come from the scope calculation, so new
+and untracked files are in; the importers come from the `import` headers of every file Lake's
+`TauCeti.*` glob finds, plus the root module `TauCeti` when it imports one of them. If the published
+revision is older than the merge base, the whole-library build also recompiles main's own modules
+that changed in between; the change cannot affect those. The axiom and lint phases read only the
+changed modules' artifacts, which this build leaves in place; modules named with `--lint-modules`
+join the build set (without their importers), which fetches them. The module-system audit
+enumerates the whole library and needs every module's `.olean`, so after a lazy build it runs as
+`module-system --scoped --modules FILE` over the changed modules (an empty list is a valid, empty
+audit); the flag is a scope, not a skip, and `isModule` is set by a module's own `module` header,
+so only the changed modules can change it. It runs after a reused build too, and the receipt marks
+the phase `scoped`.
+
+The whole-library build runs instead, after the same map fetch, when the scope is `full` or `unknown`
+(pins, lakefile, toolchain, policy, deletions, missing history), when a header cannot be read
+(guillemet names) or a tracked source is missing from the checkout (a sparse clone cannot name its
+importers), when the set would not fit one command line, when module-system is requested and the
+installed Tools cannot scope it (their `module-system --help` does not list `--scoped`; the
+older audit would fail on every module the lazy build left unrestored), and, without any fetch, when the round's
+TauCeti outputs are already installed from a shared store (`TAUCETI_PR_CACHE_INSTALLED=1`: the worker
+has them, and a fetch here would write private copies). A change outside `TauCeti/` fetches and builds
+nothing. Fleet hosts keep the eager fetch and whole-library build.
+
+A failed fetch is incomplete verification, never a failure and never a compile of the library from
+scratch: `cache-miss` when no revision within `N` has published outputs, `cache-service` when Lake
+has no `tauceti-public` service, `cache-fetch` after three transfer failures, or after the Cloudflare
+challenge waits (`LAKE_CACHE_CHALLENGE_BACKOFF`, default `60 120 240` seconds, as `lake-cache-get.sh`)
+are used up. Once the map is fetched, Lake treats an artifact download that fails or is challenged as
+a miss: it compiles the module and `--iofail` stays quiet, so the verdict stays sound and costs
+compile time. The receipt's `phases.build.lazy` records the mode and reason, changed and importer
+counts, the revision the map came from, and the modules Lake `built` and `fetched`;
+`built_outside` lists modules compiled outside the set, which also appear when the published revision
+predates the merge base. A download that hangs is not abandoned by Lake, so a lazy build whose log is
+silent for `TAUCETI_VERIFY_LAZY_IDLE_S` seconds (default 1800, `0` for never) is stopped as
+incomplete with reason `stalled`; the verification deadline above also applies. Fetched artifacts are
+kept, so rerunning continues. Lazy and ordinary receipts have different fingerprints, so neither is
+reused for the other. The fingerprint also binds the plan this invocation needs, the build mode and a
+digest of the modules it builds, so a `--stage build` run that built a few modules is not reused by a
+default run whose Tools cannot scope the audit and needs the whole library.
 The shim checker receives merge-base source and registry snapshots, strict `--fail-on-available`,
-and `--only-new` for unchanged pins outside bump policy. Older source revisions without the checker
-record an empty shim phase. CI still owns whole-library environment lint. For failures in unchanged
+and `--only-new` for unchanged pins outside bump policy. The base snapshot holds only the registry
+and the sources it tracks, which is all the checker reads there. With unchanged pins outside bump
+policy, the checker also receives `--changed-paths` listing the complete local diff against the
+merge base, as CI's ordinary-PR scope does, so its coverage scan reads the changed sources and
+sources dropped from the base registry instead of every module; checkers that predate the option
+keep the full scan. Older source revisions without the checker record an empty shim phase. CI still owns whole-library environment lint. For failures in unchanged
 modules, `--lint-modules /absolute/list` adds validated existing dotted TauCeti module names to the
 local lint list; its contents are fingerprinted. Use the same option for final verification. Write this
 list and any extra diagnostic logs outside the checkout; untracked checkout files are inputs.
@@ -108,8 +204,9 @@ The warm bound assumes a matching validated installation identity. A new identit
 mount/provenance change or identity-cache cleanup may require a full cold payload hash under the
 installation lock; other callers reuse the resulting seal. Writable/unavailable-cache fallbacks
 retain ordinary stat-keyed hashes and complete input validation.
-Temporary shim archives are removed after use. Source metadata sampling every two seconds catches mutations restored to their original bytes; a final full digest
-check rejects changed inputs. Mutable toolchain/dependency metadata is checked at phase boundaries rather
+Temporary shim archives are removed after use. Source metadata sampling catches mutations restored to their original bytes; a final full digest
+check rejects changed inputs. Each sample waits at least 20 times the previous one's cost (2 to 60 s; about 25 s on a
+42,000-file checkout), so sampling costs about 5% of a core; a file created and deleted again between samples is not seen. Mutable toolchain/dependency metadata is checked at phase boundaries rather
 than repeatedly scanning large installations during tool execution. Environment hashing is limited to build
 configuration and tool-search variables; provider credentials and agent-session variables are excluded. Generated Lake outputs are not source inputs. These fingerprints identify
 built inputs; they do not establish proof correctness or make writable caches or local receipts a

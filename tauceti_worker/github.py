@@ -3,7 +3,9 @@ GitHub REST rate-limit handling."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import hashlib
 import http.client
 import json
 import os
@@ -18,13 +20,17 @@ import urllib.request
 from pathlib import Path
 
 from . import github_transport as transport
-from .config import Die, log, one_line
+from .config import AuthenticationWait, Die, Halted, log, one_line, reactions_enabled
 from .constants import (
     _GH_PRIMARY_RE,
     _GH_SECONDARY_RE,
     _GH_TRANSIENT_RE,
+    BACKOFF_BASE,
+    BACKOFF_MAX,
     CLAIMS,
     CONTEST_CLAIM_EMOJI,
+    CONTEST_CLAIM_TTL,
+    FALLBACK_PACING,
     GH_SECONDARY_BASE,
     GH_TRANSIENT_BASE,
     GH_TRANSIENT_TRIES,
@@ -32,7 +38,15 @@ from .constants import (
     OPEN_PR_PAGE,
     TAUCETI,
 )
-from .review_diagnostics import public_diagnostic_quality
+from .identity import ACCOUNT_HALT, IDENTITY_MISMATCH, INVALID_CREDENTIALS
+
+
+def fallback():
+    """Pace the direct reads that replace a state service read which just failed (see
+    github_state.fallback); every other read goes out unpaced."""
+    from .github_state import fallback as state_fallback
+
+    return state_fallback()
 
 
 def validate_github_account(value: str) -> str:
@@ -43,6 +57,9 @@ def validate_github_account(value: str) -> str:
 
 
 _SELECTION_BASE = "_TAUCETI_GITHUB_BASE_ENV"
+# gh's configuration directory as the first selection saw it, before HOME isolation; a fresh lookup
+# after a rejected credential reads the operator's stored logins there.
+_GH_CONFIG_BASE = "_TAUCETI_GH_CONFIG_DIR"
 _SELECTION_KEYS = (
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -70,26 +87,72 @@ def unselected_github_env(env: dict[str, str] | None = None) -> dict[str, str]:
     result.pop("TAUCETI_GITHUB_ACCOUNT", None)
     result.pop("_TAUCETI_PINNED_GITHUB_ACCOUNT", None)
     result.pop("_TAUCETI_PINNED_GITHUB_SCOPE", None)
+    result.pop(_GH_CONFIG_BASE, None)
     return result
 
 
-def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
+# GitHub answers a suspended account with 403 "Sorry. Your account was suspended." Rate limits, missing
+# scopes, SSO enforcement and blocked repositories are also 403s, and none of them names an account state.
+_ACCOUNT_STATE_RE = re.compile(r"\baccount\b[^\n]{0,40}\b(?:suspended|locked)\b", re.I)
+
+
+def _identity_verdict(result) -> str | None:
+    """Why a failed `/user` read will not succeed on an immediate retry, or None when it still might.
+
+    INVALID_CREDENTIALS (HTTP 401) waits for a new credential; ACCOUNT_HALT halts the worker."""
+    text = (result.stderr or "") + "\n" + (result.stdout or "")
+    if _gh_rate_kind(text):
+        return None
+    statuses = {record.get("status") for record in getattr(result, "github_records", ())}
+    if 401 in statuses or "HTTP 401" in text:
+        return INVALID_CREDENTIALS
+    if (403 in statuses or "HTTP 403" in text) and _ACCOUNT_STATE_RE.search(text):
+        return ACCOUNT_HALT
+    return None
+
+
+def pin_github_account(
+    account: str, *, wait_for_reset: bool = False, recheck: bool = False, fresh: bool = False
+) -> str:
     """Select an account without changing gh's active login, before HOME isolation.
 
     Children reuse the parent's credential and verify its identity. A fresh worker prefers the
     named stored credential; a token-only/headless launch may supply GH_TOKEN/GITHUB_TOKEN instead.
     No credential is persisted, included in argv, or copied into worker configuration.
+
+    `recheck` asks GitHub once more instead of reusing a verification from the last hour. A wrong
+    login and a suspended or locked account raise `Halted`; a rejected credential (HTTP 401) raises
+    `AuthenticationWait`; an unanswered recheck of the credential this process tree already verified
+    returns that login. `fresh` looks the credential up again as a first selection would, ignoring
+    the token this process pinned, so a credential fixed after a 401 is picked up.
     """
     try:
         validate_github_account(account)
     except ValueError as e:
         raise Die(f"--github-account: {e}") from None
     inherited = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    pinned = os.environ.get("_TAUCETI_PINNED_GITHUB_ACCOUNT", "").lower() == account.lower()
+    was_pinned = os.environ.get("_TAUCETI_PINNED_GITHUB_ACCOUNT", "").lower() == account.lower()
+    pinned = was_pinned and not fresh
+    if fresh and _SELECTION_BASE in os.environ:
+        # The pinned GH_TOKEN was rejected; only a token the operator launched with may stand in.
+        base = json.loads(os.environ[_SELECTION_BASE])
+        inherited = base.get("GH_TOKEN") or base.get("GITHUB_TOKEN")
     token = inherited if pinned else None
+    # Only the credential this process tree already verified may outlive an unanswered recheck.
+    carried = recheck and pinned and os.environ.get("_TAUCETI_PINNED_GITHUB_SCOPE") == transport.scope()
+
+    def unanswered() -> str:
+        log(f"GitHub account {account}: identity recheck unanswered; continuing on this loop's verification")
+        return os.environ["_TAUCETI_PINNED_GITHUB_ACCOUNT"]
+
+    if _GH_CONFIG_BASE not in os.environ:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        os.environ[_GH_CONFIG_BASE] = os.environ.get("GH_CONFIG_DIR") or os.path.join(xdg, "gh")
     lookup_env = dict(os.environ)
     for name in ("GH_TOKEN", "GITHUB_TOKEN"):
         lookup_env.pop(name, None)
+    if fresh:
+        lookup_env["GH_CONFIG_DIR"] = os.environ[_GH_CONFIG_BASE]
     try:
         if not token:
             credential = subprocess.run(
@@ -135,14 +198,16 @@ def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
             verified = transport.shared_read(
                 ["identity", "github.com"],
                 verify,
-                ttl=3600 if pinned else 0,
+                ttl=3600 if pinned and not recheck else 0,
                 identity=transport.scope(env),
                 immutable=True,
             )
             identity = attempts[-1] if attempts else subprocess.CompletedProcess([], 0, verified or "", "")
+            if identity.returncode != 0 and _identity_verdict(identity):
+                break
             if verified is None and transport.observed_budget(env).get("core", (1,))[0] == 0:
                 identity.stderr = "API rate limit exceeded"
-            if identity.returncode == 0:
+            if identity.returncode == 0 or carried:
                 break
             error = (identity.stderr or "") + "\n" + (identity.stdout or "")
             kind = _gh_rate_kind(error)
@@ -176,11 +241,28 @@ def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
             waited += nap
             attempt += 1
     except (OSError, subprocess.TimeoutExpired):
+        if carried:
+            return unanswered()
         raise Die(
             f"could not authenticate GitHub account {account}; check gh installation, login, and connectivity"
         ) from None
     if identity.returncode != 0:
         # gh's stderr can contain credential material when debugging is enabled. Do not log it.
+        reason = _identity_verdict(identity)
+        if reason == INVALID_CREDENTIALS:
+            raise AuthenticationWait(
+                reason,
+                f"GitHub rejected the credential for account {account} (HTTP 401); log in again",
+                forge="github",
+            )
+        if reason == ACCOUNT_HALT:
+            raise Halted(
+                reason,
+                f"GitHub reports the account behind {account}'s credential as suspended or locked (HTTP 403)",
+                forge="github",
+            )
+        if carried:
+            return unanswered()
         if _gh_rate_kind((identity.stderr or "") + "\n" + (identity.stdout or "")) == "primary":
             raise Die(f"GitHub API rate limit exceeded while verifying account {account}; waiting for the hourly reset")
         raise Die(f"could not verify GitHub account {account}; check its credential and GitHub connectivity")
@@ -193,7 +275,11 @@ def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
     except (ValueError, TypeError, KeyError):
         raise Die(f"could not read the authenticated GitHub identity for {account}") from None
     if login.lower() != account.lower():
-        raise Die(f"requested GitHub account {account}, but the credential belongs to {login}; log in as {account}")
+        raise Halted(
+            IDENTITY_MISMATCH,
+            f"requested GitHub account {account}, but the credential belongs to {login}; log in as {account}",
+            forge="github",
+        )
     if _SELECTION_BASE not in os.environ:
         os.environ[_SELECTION_BASE] = json.dumps(
             {key: value for key, value in os.environ.items() if key in _SELECTION_KEYS or key.startswith("GIT_CONFIG_")}
@@ -205,7 +291,7 @@ def pin_github_account(account: str, *, wait_for_reset: bool = False) -> str:
     os.environ["_TAUCETI_PINNED_GITHUB_ACCOUNT"] = login
     os.environ["_TAUCETI_PINNED_GITHUB_SCOPE"] = transport.scope()
     transport.register_principal(user_id, login)
-    _pin_git_identity(login, user_id, configure_helper=not pinned)
+    _pin_git_identity(login, user_id, configure_helper=not was_pinned)
     # These caches describe a credential, not a host or worker id. In particular the dashboard
     # must never retain a previous identity/fork after selecting an account in the same process.
     for cached in (me, ensure_fork, _resolve_claims_repo):
@@ -297,6 +383,41 @@ me.cache_clear = _github_me.cache_clear
 me.cache_info = _github_me.cache_info
 
 
+# gh before 2.82.1 always asks GitHub for the retired Projects (classic) `projectCards` field, which
+# now fails, so every `gh pr edit` fails, label-only edits included. A round on an older gh does its
+# inference and then cannot update the PR it worked on (cli/cli#11983).
+GH_MIN_VERSION = (2, 82, 1)
+GH_INSTALL_URL = "https://github.com/cli/cli#installation"
+
+
+def parse_gh_version(text: str) -> tuple[int, int, int] | None:
+    """The release in `gh --version` output, or None for a dev build or unreadable output."""
+    m = re.search(r"gh version (\d+)\.(\d+)\.(\d+)", text or "")
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def gh_version() -> tuple[int, int, int] | None:
+    """The installed gh release, or None when unknown. Reads the real gh, never the worker's proxy."""
+    gh = os.environ.get("TAUCETI_REAL_GH") or shutil.which("gh")
+    if not gh:
+        return None
+    try:
+        p = subprocess.run([gh, "--version"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_gh_version(p.stdout) if p.returncode == 0 else None
+
+
+def gh_too_old() -> tuple[int, int, int] | None:
+    """The installed gh release when it is known and older than GH_MIN_VERSION, else None."""
+    version = gh_version()
+    return version if version is not None and version < GH_MIN_VERSION else None
+
+
+def format_version(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
+
+
 def can_push(repo: str) -> bool | None:
     """Does the authenticated account have push (write) access to `repo`? `true`/`false` from GitHub's
     own `permissions.push`, or None when we can't tell (network/rate-limit/parse)."""
@@ -325,6 +446,394 @@ def can_push(repo: str) -> bool | None:
     return transport.shared_read(["permissions", repo], fetch, ttl=300)
 
 
+# The same instant as the queue's `admission_signers` default and TauCetiReview's `signers.DEFAULT`.
+SIGNERS_DEFAULT = "@TauCetiProject/reviewers since 2026-12-17T17:00:00Z"
+
+
+# In a signer set `since:<epoch seconds>` counts every board last edited before that instant, as in
+# the review policy's and the queue's sets. No login has a colon.
+SIGNED_SINCE = "since:"
+_SINCE_RE = re.compile(r"(.*\S)\s+since\s+(\S+)")
+
+
+def _instant(text) -> float | None:
+    """Epoch seconds of an ISO-8601 timestamp that names its offset; None for anything else."""
+    from datetime import datetime
+
+    try:
+        at = datetime.fromisoformat(text.strip().replace("Z", "+00:00").replace("z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+    return at.timestamp() if at.tzinfo is not None else None
+
+
+def _signer_setting() -> tuple[str | None, int | None]:
+    """`(signers, start)`: the setting without its `since` clause (None when every account signs),
+    and the clause's instant in epoch seconds (None without one). A clause whose instant cannot be
+    read is no clause: the signers then count alone, as the stricter reading."""
+    spec = os.environ.get("TAUCETI_SCOREBOARD_SIGNERS", "").strip()
+    if not spec:
+        from tauceti_tools.project import active
+
+        project = active()
+        content = project.repository_ref("content").name if project is not None else TAUCETI
+        spec = SIGNERS_DEFAULT if content.lower() == "taucetiproject/tauceti" else "*"
+    clause = _SINCE_RE.fullmatch(spec)
+    start = _instant(clause[2]) if clause else None
+    spec = clause[1] if clause else spec
+    return (None if spec == "*" else spec), (None if start is None else int(start))
+
+
+def signer_spec() -> str | None:
+    """Whose scoreboards the merge queue counts: `@org/team`, a comma-separated login list, or None
+    when every account's do.
+
+    `TAUCETI_SCOREBOARD_SIGNERS` means here what it means to TauCetiReview's gate: `*` restricts
+    nobody, and unset or empty Tau Ceti uses `@TauCetiProject/reviewers` while any other configured
+    project restricts nobody. A team or a login list may end in ` since <instant>`; until that
+    instant every account's boards count, so this is None. The queue service reads its own
+    `admission_signers` setting instead, so a host that overrides one must keep the other equal."""
+    spec, start = _signer_setting()
+    return None if start is not None and time.time() < start else spec
+
+
+def board_signed(comment, signers) -> bool:
+    """Does the signer set (signer_logins) count this comment's board? A signer's does, and under
+    a `since` entry so does any board whose `updated_at` is before that instant."""
+    if ((comment.get("user") or {}).get("login") or comment.get("author") or "").lower() in signers:
+        return True
+    starts = [
+        int(s[len(SIGNED_SINCE) :]) for s in signers if s.startswith(SIGNED_SINCE) and s[len(SIGNED_SINCE) :].isdigit()
+    ]
+    edited = _instant(comment.get("updated_at")) if starts else None
+    return edited is not None and edited < max(starts)
+
+
+_MEMBERSHIP_RETRY_AT: dict = {}
+_NATIVE_SIGNERS: dict = {}
+
+
+def _native(source):
+    """The Forgejo source a review would be published on, or None for GitHub. Without `source` it
+    is the one the round is bound to (worker_sources.bound), activated or not yet."""
+    if source is None:
+        from .worker_sources import bound
+
+        source = bound()
+    return source if getattr(source, "direct_source", False) is True else None
+
+
+class TeamUnseen(Exception):
+    """The organization's team list, which Forgejo gives every member of the organization
+    (routers/api/v1/api.go, `orgs/{org}/teams`), has no team of that name: it was renamed or
+    removed, or the setting names another. `until` is when to ask again."""
+
+    def __init__(self, message, until):
+        super().__init__(message)
+        self.until = until
+
+
+class _Unseen:
+    """scoreboard_membership's answer when the Forgejo team was not found (TeamUnseen): no review,
+    as for a non-member, but reported as what it is. False in a test, unequal to True and None."""
+
+    def __bool__(self):
+        return False
+
+    def __repr__(self):
+        return "UNSEEN"
+
+
+UNSEEN = _Unseen()
+
+
+def _unanswered_path(source, spec):
+    from .budget import budget_dir
+
+    name = hashlib.sha256(f"{source.cache_namespace}\0{spec}".encode()).hexdigest()[:32]
+    return budget_dir() / "review-team-unanswered" / f"{name}.json"
+
+
+def _unanswered_record(source, spec):
+    """The host's record of the last listings of the team that this credential could not make:
+    `{"count", "until", "problem", "status", "unseen"}` (`unseen` when the team was not found, else
+    `status` is the HTTP refusal), or None. An unreadable or implausible record is none."""
+    try:
+        record = json.loads(_unanswered_path(source, spec).read_text())
+        count, until, unseen = record["count"], float(record["until"]), record["unseen"] is True
+        problem, status = str(record["problem"]), int(record["status"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(count, int) or count < 1 or until > time.time() + BACKOFF_MAX + 60:
+        return None
+    return {"count": count, "until": until, "problem": problem, "status": status, "unseen": unseen}
+
+
+def _unanswered_backoff(count):
+    """Seconds until the team is listed again after `count` listings in a row that this account
+    could not make: the worker loop's escalating no-progress backoff (loop.py), so a minute, then
+    doubling to its cap."""
+    return min(BACKOFF_BASE * (1 << min(count, 5)), BACKOFF_MAX)
+
+
+def _native_signers(source, spec) -> frozenset[str]:
+    """The lowercased signer logins on a Forgejo source: the listed logins, or the members of its
+    own team of that name. A login means something only on the forge that issued it, and no App
+    signs there.
+
+    The team is found in the organization's paginated team list, which Forgejo gives every member of
+    the organization; its search shows an account that is not a site administrator only the teams
+    that account is on (routers/api/v1/org/team.go `SearchTeam`). Forgejo lists a team's members only
+    to the organization's owners, the team's own members and site administrators
+    (routers/api/v1/permissions/req_team_membership.go). A refusal (403 or 404: an account outside
+    the organization, a token without `read:organization`, or an organization member outside the
+    team) or a team missing from the list means this account cannot be shown to sign. The host then
+    lists again only after `_unanswered_backoff`, which grows while the answer stays the same; a
+    listing forgets it. A listing is kept for fifteen minutes, any other failure for one."""
+    from urllib.parse import quote
+
+    from tauceti_tools.forge import ForgeError
+
+    from .runtime_status import atomic_json
+
+    if not spec.startswith("@"):
+        return frozenset(s.strip().lower() for s in spec.split(",") if s.strip())
+    org, _, team = spec[1:].partition("/")
+    key = (source.cache_namespace, spec)
+    until, logins, problem, status, unseen = _NATIVE_SIGNERS.get(key, (0, None, "", 0, False))
+    if time.time() >= until:
+        record = _unanswered_record(source, spec)
+        if record is not None and time.time() < record["until"]:
+            until, logins, problem = record["until"], None, record["problem"]
+            status, unseen = record["status"], record["unseen"]
+        else:
+            try:
+                try:
+                    teams = source.api.collection(f"orgs/{quote(org)}/teams")
+                except ForgeError as error:
+                    if error.status not in (403, 404):
+                        raise
+                    raise ForgeError(
+                        f"Forgejo refused this account the teams of {org}: it is not in the organization, or "
+                        "its token lacks the read:organization scope",
+                        status=error.status,
+                    ) from error
+                ids = [row.get("id") for row in teams if isinstance(row, dict) and row.get("name") == team]
+                if not ids:
+                    raise TeamUnseen(f"{org} lists no team {team}", 0)
+                if len(ids) != 1:
+                    raise ForgeError(f"no single Forgejo team {org}/{team}")
+                try:
+                    rows = source.api.collection(f"teams/{ids[0]}/members")
+                except ForgeError as error:
+                    if error.status not in (403, 404):
+                        raise
+                    raise ForgeError(
+                        f"Forgejo lists the members of {org}/{team} only to them and the organization's owners",
+                        status=error.status,
+                    ) from error
+                logins = frozenset(row["login"].lower() for row in rows)
+                if record is not None:
+                    _unanswered_path(source, spec).unlink(missing_ok=True)
+                if not logins:
+                    raise ForgeError(f"the listing of {org}/{team} names nobody")
+                until, problem, status, unseen = time.time() + 900, "", 0, False
+            except (TeamUnseen, ForgeError, KeyError, TypeError, AttributeError) as error:
+                logins, problem = None, str(error) or type(error).__name__
+                status, unseen = getattr(error, "status", 0), isinstance(error, TeamUnseen)
+                if unseen or status in (403, 404):
+                    count = (record or {}).get("count", 0) + 1
+                    until = time.time() + _unanswered_backoff(count)
+                    with contextlib.suppress(OSError):
+                        atomic_json(
+                            _unanswered_path(source, spec),
+                            {"count": count, "until": until, "problem": problem, "status": status, "unseen": unseen},
+                            durable=False,
+                        )
+                else:
+                    until = time.time() + 60
+        _NATIVE_SIGNERS[key] = (until, logins, problem, status, unseen)
+    if logins is None:
+        raise TeamUnseen(problem, until) if unseen else ForgeError(problem, status=status)
+    return logins
+
+
+def _native_membership(source, spec):
+    from tauceti_tools.forge import ForgeError
+
+    where = source.repository.forge.url
+    actor = source.authenticated_actor()
+    if actor is None:
+        log(f"review: skipped on {where}; its worker identity is unavailable")
+        return None
+
+    def again():
+        wait = _NATIVE_SIGNERS.get((source.cache_namespace, spec), (0,))[0] - time.time()
+        return f"listed again in about {max(1, round(wait / 60))} min"
+
+    try:
+        member = actor.login.lower() in _native_signers(source, spec)
+    except TeamUnseen as error:
+        log(
+            f"review: not reviewing on {where} this round; {actor.login} cannot see {spec} there: "
+            f"{one_line(str(error))} (the team may have another name); {again()}"
+        )
+        return UNSEEN
+    except ForgeError as error:
+        if error.status not in (403, 404):
+            log(f"review: skipped on {where} for now; cannot list {spec} there ({one_line(str(error))})")
+            return None
+        log(
+            f"review: skipped on {where}; {actor.login} may not list {spec} there (HTTP {error.status}): "
+            f"{one_line(str(error))}; {again()}"
+        )
+        return False
+    if not member:
+        log(
+            f"review: skipped on {where}; {actor.login} is not a member of {spec} there, whose reviews "
+            "are the only ones that count"
+        )
+    return member
+
+
+def scoreboard_membership(source=None):
+    """Does the account this worker publishes as sign scoreboards on `source` (a Forgejo source, or
+    GitHub; by default the forge the round is bound to)? Each forge is asked about its own account
+    and its own team. None when the forge did not say: only an answer (a member, or a refusal) is
+    kept for fifteen minutes, and a failed read is asked again after a minute. UNSEEN (false) when
+    the Forgejo organization lists no such team: no review, listed again with backoff."""
+    spec = signer_spec()
+    if spec is None:
+        return True
+    native = _native(source)
+    if native is not None:
+        return _native_membership(native, spec)
+    try:
+        login = _github_me()
+    except Die as error:
+        log(f"review: skipped; no GitHub account to check against {spec} ({one_line(str(error))})")
+        return None
+    if not spec.startswith("@"):
+        return login.lower() in {s.strip().lower() for s in spec.split(",")}
+    org, _, team = spec[1:].partition("/")
+
+    def fetch():
+        r = gh_run(["gh", "api", f"orgs/{org}/teams/{team}/memberships/{login}", "--jq", ".state"])
+        if r.returncode and "HTTP 404" not in (r.stderr or ""):
+            raise RuntimeError(one_line(r.stderr or "") or "the membership read failed")
+        member = r.returncode == 0 and (r.stdout or "").strip() == "active"
+        if not member:
+            log(f"review: skipped; {login} is not a member of {spec}, whose reviews are the only ones that count")
+        return member
+
+    key = (spec, login)
+    if time.time() < _MEMBERSHIP_RETRY_AT.get(key, 0):
+        return None
+    try:
+        return transport.shared_read(["scoreboard-signers", spec, login], fetch, ttl=900)
+    except Exception as error:  # noqa: BLE001 - a rate limit or an outage is not an answer
+        _MEMBERSHIP_RETRY_AT[key] = time.time() + 60
+        log(f"review: skipped for now; cannot read {login}'s membership of {spec} ({one_line(str(error))})")
+        return None
+
+
+def signs_scoreboards(source=None) -> bool:
+    """Only signers' reviews count toward merging, so every other worker leaves the Review phase
+    out on that forge. An unreadable membership also reads as no: the cost is a review skipped
+    until the forge answers, never one the queue ignores."""
+    return scoreboard_membership(source) is True
+
+
+# The review Apps sign wherever a team does: an App cannot join a team.
+APP_SIGNERS = frozenset({"tauceti-review-bot[bot]", "tauceti-review-poster[bot]"})
+
+
+def signer_logins(source=None) -> frozenset[str] | None:
+    """The lowercased logins whose scoreboards count on `source` (as for scoreboard_membership), or
+    None when everyone's do or this account cannot list the team (only its members can see it)."""
+    spec = signer_spec()
+    if spec is None:
+        return None
+    start = _signer_setting()[1]
+    since = frozenset() if start is None else frozenset({f"{SIGNED_SINCE}{start}"})
+    native = _native(source)
+    if native is not None:
+        try:
+            return _native_signers(native, spec) | since
+        except Exception:  # noqa: BLE001 - as below: an unlistable team leaves every board readable
+            return None
+    if not spec.startswith("@"):
+        return frozenset(s.strip().lower() for s in spec.split(",") if s.strip()) | APP_SIGNERS | since
+    org, _, team = spec[1:].partition("/")
+
+    def fetch():
+        r = gh_run(["gh", "api", "--paginate", f"orgs/{org}/teams/{team}/members?per_page=100", "--jq", ".[].login"])
+        logins = sorted({line.strip().lower() for line in (r.stdout or "").splitlines() if line.strip()})
+        if r.returncode != 0 or not logins:
+            raise RuntimeError(f"cannot list {spec}")
+        return logins
+
+    try:
+        return frozenset(transport.shared_read(["scoreboard-signer-list", spec], fetch, ttl=900)) | APP_SIGNERS | since
+    except Exception:  # noqa: BLE001 - an unlistable team leaves every board readable, as before
+        return None
+
+
+# GitHub rejects any push that creates or changes a file under .github/workflows/ unless the
+# credential holds the `workflow` OAuth scope. Merging main into a PR branch carries main's workflow
+# edits, so without it a conflict or fix round builds and checks its work, then cannot publish it.
+WORKFLOW_SCOPE_REFRESH = "gh auth refresh --hostname github.com --scopes workflow"
+
+
+def parse_oauth_scopes(response: str) -> frozenset[str] | None:
+    """The `X-OAuth-Scopes` header of an `gh api --include` response, or None when it is absent."""
+    for line in response.splitlines():
+        if not line.strip():
+            break  # end of the headers
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == "x-oauth-scopes":
+            return frozenset(s.strip() for s in value.split(",") if s.strip())
+    return None
+
+
+def token_scopes() -> frozenset[str] | None:
+    """Classic OAuth scopes GitHub reports for the active credential, or None when unknown.
+
+    Unknown covers a failed read and tokens that carry permissions instead of scopes (fine-grained
+    PATs, App tokens), which GitHub reports no scope list for. Callers must never treat None as
+    missing. Forgejo sources have no OAuth scopes, so they are always unknown."""
+    from .worker_sources import current
+
+    if current() is not None:
+        return None
+
+    def fetch():
+        try:
+            r = gh_run(["gh", "api", "--include", "user"])
+        except (OSError, subprocess.SubprocessError):
+            return None  # gh missing or not executable: unknown, as documented
+        if r.returncode != 0:
+            return None  # A failed read is never shared.
+        scopes = parse_oauth_scopes(r.stdout or "")
+        return {"scopes": None if scopes is None else sorted(scopes)}
+
+    # A credential's scopes change only when it is reissued, which changes the shared key, so
+    # every round on the host need not ask again.
+    value = transport.stable_read(["token_scopes"], fetch, ttl=TOKEN_SCOPES_TTL)
+    if not isinstance(value, dict) or value.get("scopes") is None:
+        return None
+    return frozenset(value["scopes"])
+
+
+TOKEN_SCOPES_TTL = 3600  # Seconds one credential's OAuth scopes are shared on the host.
+
+
+def workflow_scope_missing() -> bool:
+    """True only when GitHub reports this credential's scopes and `workflow` is not among them."""
+    scopes = token_scopes()
+    return scopes is not None and "workflow" not in scopes
+
+
 def claims_repo() -> str:
     """Where this worker publishes its cooperative claim leases (`refs/tauceti-claims/<key>`).
 
@@ -341,9 +850,9 @@ def _resolve_claims_repo() -> str:
     contributor's own fork.
 
     Canonical is deliberately not a candidate. Nobody outside the org can push there, and a claim repo
-    you cannot push to is worse than no claim at all: every `acquire` errors, every worker proceeds
-    unclaimed, and a fleet of four spends four subscriptions on one report. The fork always works, so
-    a brand-new operator de-duplicates within their own fleet on day one; CLAIMS then widens that to
+    you cannot push to is worse than no claim at all: every `acquire` errors, and every claimed task
+    (repairs, reviews, authoring, progress) defers until the namespace becomes writable. The fork
+    always works, so a brand-new operator de-duplicates within their own fleet on day one; CLAIMS then widens that to
     every operator, and is granted automatically on their first merged PR.
 
     `can_push` returning None (network, rate limit, or a private CLAIMS we cannot see) picks the fork:
@@ -355,9 +864,9 @@ def _resolve_claims_repo() -> str:
     try:
         fork = ensure_fork()
     except Die as e:
-        # Claims are [COOP]: never fail a round over one. Naming a repo we cannot push to leaves
-        # `acquire` erroring and every task proceeding unclaimed, which is exactly the old behaviour.
-        log(f"claims: no writable claim namespace ({e}) — rounds will proceed unclaimed")
+        # Never fail a round over the lookup itself. Naming a repo we cannot push to leaves `acquire`
+        # erroring, which defers each claimed task until the namespace becomes writable.
+        log(f"claims: no writable claim namespace ({e}) — claimed work will defer until one is")
         return CLAIMS
     log(
         f"claims: {fork} (your fork — de-duplicating within your own fleet; the shared namespace "
@@ -620,11 +1129,32 @@ def gh_run(argv: list[str], *, cwd: Path | None = None, max_wait: int | None = N
     waited = 0
     attempt = 0
     tries = 0
+    paced = 0
+    began = time.time()
     while True:
-        p = run(argv, cwd=cwd)
+        with transport.latched_pacing() if paced else contextlib.nullcontext():
+            p = run(argv, cwd=cwd)
+        if paced and FALLBACK_PACING not in (p.stderr or ""):
+            # The paced read was finally sent: its earlier refusals are not a pause of this stage.
+            transport.clear_block("fallback", began)
         if p.returncode == 0:
             return p
         text = (p.stderr or "") + "\n" + (p.stdout or "")
+        if FALLBACK_PACING in text:
+            # This host's own pacing of reads that replace a failing state service: a short local
+            # wait, not GitHub's hourly limit, so the round keeps its work and asks again.
+            nap = _gh_secondary_wait(text, 0)
+            if (
+                paced >= GH_TRANSIENT_TRIES
+                or not transport.retry_reads()
+                or (max_wait is not None and waited + nap > max_wait)
+            ):
+                return p
+            log(f"gh: fallback read pacing; retrying in {nap}s ({' '.join(argv[1:3])})")
+            time.sleep(nap)
+            waited += nap
+            paced += 1
+            continue
         kind = _gh_rate_kind(text)
         if kind is None:
             if not (_gh_transient(text) and _gh_read_only(argv)) or tries >= GH_TRANSIENT_TRIES:
@@ -783,7 +1313,8 @@ class GitHub:
         available, rows = read(self.repo, "open_prs")
         if available:
             return rows
-        return transport.shared_read(["open_prs", self.repo, page], lambda: self._open_prs(page=page), ttl=15)
+        with fallback():
+            return transport.shared_read(["open_prs", self.repo, page], lambda: self._open_prs(page=page), ttl=15)
 
     def _open_prs(self, *, page: int = OPEN_PR_PAGE) -> list[dict]:
         """Every open PR, paged, in the same shape `gh pr list --json` returns (so PRInfo.from_json
@@ -845,8 +1376,10 @@ class GitHub:
     def pr_list(self, fields: list[str], *, author: str | None = None, state: str = "open") -> list[dict]:
         from .github_state import read
 
+        paced = contextlib.nullcontext()  # Only an open listing asks the state service first.
         if state == "open":
             available, rows = read(self.repo, "open_prs")
+            paced = fallback()
             if available and all(all(f in row for f in fields) for row in rows):
                 return [
                     {f: row[f] for f in fields}
@@ -856,7 +1389,8 @@ class GitHub:
         args = ["pr", "list", "--repo", self.repo, "--state", state, "--limit", "200", "--json", ",".join(fields)]
         if author:
             args += ["--author", author]
-        p = self._gh(args)
+        with paced:
+            p = self._gh(args)
         if p.returncode != 0:
             raise GitHubError(f"gh pr list failed: {p.stderr.strip()}")
         return json.loads(p.stdout or "[]")
@@ -957,15 +1491,25 @@ class GitHub:
         return transport.shared_read(["target_queue_landed", self.repo, number, branch], fetch, ttl=120)
 
     def issue_list(
-        self, repo: str, *, labels: list[str] | None = None, fields: list[str], state: str = "open", limit: int = 200
+        self,
+        repo: str,
+        *,
+        labels: list[str] | None = None,
+        fields: list[str],
+        state: str = "open",
+        limit: int = 200,
+        ttl: float = 120,
     ) -> list[dict]:
         """List issues in `repo` (explicit, since the client is bound to its own repo), filtered by
         ALL of `labels` (repeated --label = AND; gh handles slashes in label names). Each dict has
-        the requested `fields`. Raises GitHubError on failure."""
+        the requested `fields`; a direct read is shared on the host for `ttl` seconds. Raises
+        GitHubError on failure."""
         from .github_state import read
 
+        paced = contextlib.nullcontext()  # Only an open listing asks the state service first.
         if state == "open":
             available, rows = read(repo, "open_issues")
+            paced = fallback()
             if available and all(all(f in row for f in fields) for row in rows):
                 return [
                     {f: row[f] for f in fields}
@@ -982,7 +1526,8 @@ class GitHub:
                 raise GitHubError(f"gh issue list failed: {p.stderr.strip()}")
             return json.loads(p.stdout or "[]")
 
-        return transport.shared_read(["issue_list", repo, fields, labels, state, limit], fetch, ttl=120)
+        with paced:
+            return transport.shared_read(["issue_list", repo, fields, labels, state, limit], fetch, ttl=ttl)
 
     def pr_view(self, pr: int, fields: list[str]) -> dict | None:
         from .github_state import read
@@ -990,7 +1535,8 @@ class GitHub:
         available, row = read(self.repo, "pr", number=pr)
         if available and all(f in row for f in fields):
             return {f: row[f] for f in fields}
-        p = self._gh(["pr", "view", str(pr), "--repo", self.repo, "--json", ",".join(fields)])
+        with fallback():
+            p = self._gh(["pr", "view", str(pr), "--repo", self.repo, "--json", ",".join(fields)])
         if p.returncode != 0:
             return None
         return json.loads(p.stdout or "{}")
@@ -1008,17 +1554,22 @@ class GitHub:
 
     def commit_status(self, sha: str, context: str) -> str:
         """The newest state of one commit-status context on `sha`, fresh; "" when absent or unreadable."""
+        return str(self.commit_status_row(sha, context).get("state", ""))
+
+    def commit_status_row(self, sha: str, context: str) -> dict:
+        """The newest commit status of one context on `sha` (its `state` and `description`), fresh;
+        {} when absent or unreadable."""
         if not re.fullmatch(r"[0-9a-f]{40}", sha):
-            return ""
+            return {}
         with transport.read_context(fresh=True):
             result = self._gh(["api", f"repos/{self.repo}/commits/{sha}/status?per_page=100"])
         if result.returncode:
-            return ""
+            return {}
         try:
             rows = [s for s in json.loads(result.stdout).get("statuses", []) if s.get("context") == context]
         except (ValueError, AttributeError):
-            return ""
-        return str(max(rows, key=lambda s: s.get("id") or 0).get("state", "")) if rows else ""
+            return {}
+        return max(rows, key=lambda s: s.get("id") or 0) if rows else {}
 
     def add_label(self, pr: int, name: str) -> bool:
         result = self._gh(["api", "-X", "POST", f"repos/{self.repo}/issues/{int(pr)}/labels", "-f", f"labels[]={name}"])
@@ -1100,77 +1651,6 @@ class GitHub:
             log(f"bump #{pr}: integration handoff unavailable; leaving it for a later round ({type(error).__name__})")
             return None
 
-    @staticmethod
-    def _stuck_issue_body(pr: int, reason: str, diagnostic: str = "") -> str:
-        detail = (
-            f"\n\nLatest allow-listed worker diagnostics:\n\n{diagnostic}"
-            if diagnostic
-            else "\n\nNo public worker diagnostic was retained."
-        )
-        return (
-            f"The autonomous worker cannot make progress on #{pr}: {reason}\n"
-            f"{detail}\n\n"
-            f"It can be neither merged (not all-green) nor auto-retired (its review rounds "
-            f"are not advancing). This issue calls for an infrastructure repair, not a one-off "
-            f"manual review. The worker re-checks each round and will close this issue's PR-side "
-            f"concern once #{pr} merges or is closed.\n\n"
-            f"<!--tauceti-review-stuck:{pr}-->"
-        )
-
-    def ensure_stuck_issue(self, pr: int, reason: str, diagnostic: str = "") -> None:
-        """Ensure a tracking issue exists for a PR the automation can't make progress on (a permanent
-        record so a human notices). An existing issue is updated when a later worker has a better
-        diagnostic. Deduped by an exact title: one open issue per stuck PR across the whole fleet.
-        Best-effort — a GitHub failure is non-fatal (the per-round warning still fires); never raises."""
-        title = f"Review stuck: PR #{pr}"
-        try:
-            p = self._gh(
-                [
-                    "issue",
-                    "list",
-                    "--repo",
-                    self.repo,
-                    "--state",
-                    "open",
-                    "--search",
-                    f'in:title "{title}"',
-                    "--json",
-                    "number,title,body",
-                ]
-            )
-            body = self._stuck_issue_body(pr, reason, diagnostic)
-            matches = []
-            if p.returncode == 0:
-                matches = [
-                    issue
-                    for issue in json.loads(p.stdout or "[]")
-                    if isinstance(issue, dict) and issue.get("title") == title
-                ]
-            if matches:
-                issue = matches[0]
-                existing_body = issue.get("body") if isinstance(issue.get("body"), str) else ""
-                # Keep equally useful peer reports stable, but let an actual diagnosis
-                # replace "review command failed". The comparison uses fixed public
-                # categories only; raw subprocess output never crosses this boundary.
-                has_public_diagnostic = "Latest allow-listed worker diagnostics:" in existing_body
-                better = public_diagnostic_quality(body) > public_diagnostic_quality(existing_body)
-                if existing_body != body and (not has_public_diagnostic or better):
-                    self._gh(
-                        [
-                            "issue",
-                            "edit",
-                            str(issue["number"]),
-                            "--repo",
-                            self.repo,
-                            "--body",
-                            body,
-                        ]
-                    )
-                return
-            self._gh(["issue", "create", "--repo", self.repo, "--title", title, "--body", body])
-        except Exception:
-            pass
-
     def rebase_requested(self, pr: int, head: str) -> bool:
         """A trusted sweep handoff for this exact head; stale requests spend no attempts."""
         if not re.fullmatch(r"[0-9a-f]{40}", head):
@@ -1205,7 +1685,8 @@ class GitHub:
         available, rows = read(self.repo, "issue_comments", number=pr)
         if available:
             return rows
-        return transport.shared_read(["issue_comments", self.repo, pr], lambda: self._issue_comments(pr))
+        with fallback():
+            return transport.shared_read(["issue_comments", self.repo, pr], lambda: self._issue_comments(pr))
 
     def _query(self, query: str, **variables) -> dict | None:
         args = ["api", "graphql", "-f", f"query={query}"]
@@ -1283,7 +1764,8 @@ class GitHub:
 
         available, rows = read(self.repo, "review_comments", number=pr)
         if not available:
-            rows = transport.shared_read(["review_comments", self.repo, pr], lambda: self._review_comments(pr))
+            with fallback():
+                rows = transport.shared_read(["review_comments", self.repo, pr], lambda: self._review_comments(pr))
         if rows is not None:
             self._review_nodes.update({c["id"]: c["node_id"] for c in rows})
         return rows
@@ -1356,15 +1838,17 @@ class GitHub:
         available, row = read(self.repo, "progress", number=pr)
         if available:
             return row
+        paced = fallback()
         owner, _, name = self.repo.partition("/")
         q = (
             "query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){"
             "pullRequest(number:$pr){headRefOid state isDraft lastEditedAt labels(first:100){nodes{name}} "
             "comments{totalCount} reviewThreads(first:100){totalCount nodes{comments{totalCount}}}}}}"
         )
-        p = self._gh(
-            ["api", "graphql", "-f", f"query={q}", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"pr={pr}"]
-        )
+        with paced:
+            p = self._gh(
+                ["api", "graphql", "-f", f"query={q}", "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"pr={pr}"]
+            )
         if p.returncode != 0:
             return None
         try:
@@ -1374,7 +1858,8 @@ class GitHub:
             d = payload["data"]["repository"]["pullRequest"]
             threads = d["reviewThreads"]
             if threads["totalCount"] > 100:  # beyond one page — get the exact count via REST
-                return self._pr_progress_state_rest(pr, d["headRefOid"], d.get("state"))
+                with fallback():
+                    return self._pr_progress_state_rest(pr, d["headRefOid"], d.get("state"))
             nc = d["comments"]["totalCount"] + sum(t["comments"]["totalCount"] for t in threads["nodes"])
             return {
                 "head": d["headRefOid"],
@@ -1459,6 +1944,10 @@ class GitHub:
         available, rows = read(self.repo, "reactions", id=comment_id)
         if available:
             return rows
+        with fallback():
+            return self._reactions_direct(comment_id)
+
+    def _reactions_direct(self, comment_id: int) -> list[dict] | None:
         from .github_catalog import prefer_rest, rest_collection
 
         if prefer_rest():
@@ -1509,13 +1998,12 @@ class GitHub:
     def fresh_claim_age(self, comment_id: int, emoji: str = CONTEST_CLAIM_EMOJI) -> int | None:
         """Seconds since the newest `emoji` reaction on this comment, or None if there is none (or the
         fetch failed — fail OPEN: a transient API error must not let a stale claim block work forever,
-        and the worst case of a missed claim is a rare double-review, which we've accepted)."""
+        and the worst case of a missed claim is a rare double-review, which we've accepted). A claim
+        a worker on this host recorded locally (see add_reaction) counts like a reaction."""
         with transport.read_context(fresh=True, direct=True):
             rs = self.reactions(comment_id)
-        if not rs:
-            return None
-        newest = 0
-        for r in rs:
+        newest = _local_claim(comment_id, emoji)[0]
+        for r in rs or ():
             if r.get("content") != emoji:
                 continue
             ts = _parse_iso8601(r.get("created_at"))
@@ -1525,9 +2013,18 @@ class GitHub:
             return None
         return max(0, int(time.time()) - newest)
 
-    def add_reaction(self, comment_id: int, emoji: str = CONTEST_CLAIM_EMOJI) -> bool:
-        """Add `emoji` to a review comment (idempotent per (login, content)). False on failure — a
-        claim we couldn't post just means a peer may double up, which is acceptable."""
+    def add_reaction(self, comment_id: int, emoji: str = CONTEST_CLAIM_EMOJI) -> bool | None:
+        """Claim a contest: add `emoji` to a review comment (idempotent per (login, content)). False on
+        failure — a claim we couldn't post just means a peer may double up, which is acceptable.
+
+        Whatever TAUCETI_REACTIONS says, the claim is first a file under the shared GitHub state
+        directory, taken under its lock, so the workers sharing that directory exclude each other
+        even when only some of them post reactions; None means one of them holds an unexpired claim,
+        and then nothing is posted. With TAUCETI_REACTIONS=0 that file is the whole claim, and workers
+        elsewhere cannot see it."""
+        local = _record_local_claim(comment_id, emoji)
+        if local is None or not reactions_enabled():
+            return local
         p = self._gh(
             ["api", "-X", "POST", f"/repos/{self.repo}/pulls/comments/{comment_id}/reactions", "-f", f"content={emoji}"]
         )
@@ -1542,8 +2039,16 @@ class GitHub:
         return p.returncode == 0
 
     def remove_reaction(self, comment_id: int, emoji: str = CONTEST_CLAIM_EMOJI) -> bool:
-        """Remove our own `emoji` reaction from a review comment (releases the claim). Looks up the
-        reaction id for THIS login, then deletes it; a no-op (True) if we hold none."""
+        """Release the claim add_reaction took: this process's record on the host and, with reactions
+        on, our own `emoji` reaction on the review comment."""
+        released = _release_local_claim(comment_id, emoji)
+        if not reactions_enabled():
+            return released
+        deleted = self._delete_own_reaction(comment_id, emoji)
+        return released and deleted
+
+    def _delete_own_reaction(self, comment_id: int, emoji: str) -> bool:
+        """Looks up the reaction id for THIS login, then deletes it; a no-op (True) if we hold none."""
         ids = getattr(self, "_claim_reaction_ids", {})
         rid = ids.get((comment_id, emoji))
         if rid is None:
@@ -1561,6 +2066,57 @@ class GitHub:
         if p.returncode == 0:
             ids.pop((comment_id, emoji), None)
         return p.returncode == 0
+
+
+def _local_claim_path(comment_id: int, emoji: str) -> Path:
+    return transport.root() / "contest-claims" / f"{int(comment_id)}-{emoji}.json"
+
+
+def _claimant() -> str:
+    return f"{os.environ.get('TAUCETI_WORKER_ID', '')}:{os.getpid()}"
+
+
+def _local_claim(comment_id: int, emoji: str) -> tuple[int, str | None]:
+    """(epoch, holder) of the claim recorded on this host for a review comment; (0, None) without one."""
+    try:
+        record = json.loads(_local_claim_path(comment_id, emoji).read_text())
+        return int(record["at"]), str(record["holder"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0, None
+
+
+def _local_claims_lock():
+    return transport.locked(transport.root() / "contest-claims" / "claims.lock")
+
+
+def _record_local_claim(comment_id: int, emoji: str) -> bool | None:
+    path = _local_claim_path(comment_id, emoji)
+    try:
+        with _local_claims_lock():
+            at, holder = _local_claim(comment_id, emoji)
+            if holder not in (None, _claimant()) and time.time() - at < CONTEST_CLAIM_TTL:
+                return None
+            transport.atomic(path, {"at": int(time.time()), "holder": _claimant()})
+            # A worker that died mid-review never released its record; nothing else would remove it.
+            for other in path.parent.glob("*.json"):
+                try:
+                    if time.time() - other.stat().st_mtime >= CONTEST_CLAIM_TTL:
+                        other.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        return False
+    return True
+
+
+def _release_local_claim(comment_id: int, emoji: str) -> bool:
+    try:
+        with _local_claims_lock():
+            if _local_claim(comment_id, emoji)[1] == _claimant():
+                _local_claim_path(comment_id, emoji).unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
 
 
 def _parse_retry_after(raw: str | None) -> float | None:

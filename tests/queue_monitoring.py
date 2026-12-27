@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Public export invariants using actual queue records and attributed Git history."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import io
 import json
 import os
@@ -154,6 +157,97 @@ url = "https://private.invalid"
         self.assertEqual(len(exported["claims"]), 1)
         self.assertEqual(exported["workers"][0]["id"], monitoring.worker_alias("repair-a"))
         self.assertEqual(exported["workers"][0]["errors"], 0)
+
+    def test_open_task_claim_history_tells_a_looping_repair_from_a_working_one(self):
+        sentinel = "DO_NOT_PUBLISH_SECRET"
+        self.github.admins.add("admin-worker")
+        self.controller.set_setting("claim_ttl_seconds", 3600, "test")
+        batch = self.controller._head()
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        reasons = ["agent_failed", "agent_failed", f"{sentinel} free text", "agent_failed"]
+        for reason in reasons:
+            claim = self.controller.claim_task("fixture", "admin-worker")
+            self.assertEqual(claim.task_id, task_id)
+            self.clock.advance(1200)
+            self.controller.release_task(task_id, claim.claim_token, reason, sentinel)
+            self.clock.advance(60)
+        current = self.controller.claim_task("fixture", "admin-worker")
+        self.controller.store.update("claims", {"token": current.claim_token}, token=sentinel)
+        exported = self.export()
+        self.assertNotIn(sentinel, json.dumps(exported))
+        [task] = [t for t in exported["tasks"] if t["id"] == str(task_id)]
+        history = task["claim_history"]
+        self.assertEqual(history["claims"], 5)
+        self.assertEqual(history["submissions"], 0)
+        self.assertIsNone(history["last_submission_at"])
+        self.assertEqual(history["releases_since_submission"], 4)
+        self.assertEqual(
+            [r["reason"] for r in history["recent_releases"]], ["agent_failed", "other", "agent_failed", "agent_failed"]
+        )
+        newest = history["recent_releases"][0]
+        self.assertEqual(newest["released_at"], monitoring.iso(self.clock() - 60))
+        self.assertEqual(newest["claimed_at"], monitoring.iso(self.clock() - 1260))
+        # The current claim is the public active claim, by worker alias only.
+        [claim] = [c for c in exported["claims"] if c["task_id"] == str(task_id)]
+        self.assertEqual(claim["worker"], monitoring.worker_alias("fixture"))
+
+        # A submission resets the count of releases that delivered nothing.
+        self.controller.store.insert(
+            "submissions",
+            task_id=task_id,
+            claim_id=None,
+            tip=batch["tip"],
+            accepted=0,
+            reason=sentinel,
+            created_at=self.clock(),
+        )
+        self.controller.store.update("tasks", {"id": task_id}, submissions=1)
+        self.clock.advance(60)
+        history = next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"]
+        self.assertEqual(history["submissions"], 1)
+        self.assertEqual(history["last_submission_at"], monitoring.iso(self.clock() - 60))
+        self.assertEqual(history["releases_since_submission"], 0)
+        self.assertEqual(len(history["recent_releases"]), 4)
+
+        # Only open tasks carry a history, and at most RECENT_RELEASES releases.
+        with patch.object(monitoring, "RECENT_RELEASES", 2):
+            self.assertEqual(
+                len(
+                    next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"][
+                        "recent_releases"
+                    ]
+                ),
+                2,
+            )
+        self.controller.store.update("tasks", {"id": task_id}, state="superseded")
+        self.assertNotIn("claim_history", next(t for t in self.export()["tasks"] if t["id"] == str(task_id)))
+
+    def test_recent_releases_are_newest_released_first(self):
+        # Releases are ordered by release time, not by claim id, and a long worker-supplied reason is
+        # replaced inside SQLite before it reaches the projection.
+        self.github.admins.add("admin-worker")
+        self.controller.set_setting("claim_ttl_seconds", 3600, "test")
+        batch = self.controller._head()
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        for reason in ("agent_failed", "x" * 100_000, "expired"):
+            claim = self.controller.claim_task("fixture", "admin-worker")
+            self.clock.advance(600)
+            self.controller.release_task(task_id, claim.claim_token, reason, "")
+            self.clock.advance(60)
+        first = min(r["id"] for r in self.controller.store.rows("claims", {"task_id": task_id}))
+        self.controller.store.update("claims", {"id": first}, released_at=self.clock() + 30)
+        self.clock.advance(60)
+        history = next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"]
+        self.assertEqual([r["reason"] for r in history["recent_releases"]], ["agent_failed", "expired", "other"])
+        self.assertEqual(history["releases_since_submission"], 3)
+
+    def test_legacy_task_counters_are_unknown_not_zero(self):
+        self.controller.store.execute("ALTER TABLE tasks DROP COLUMN claims")
+        batch = self.controller._head()
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        history = next(t for t in self.export()["tasks"] if t["id"] == str(task_id))["claim_history"]
+        self.assertIsNone(history["claims"])
+        self.assertEqual(history["submissions"], 0)
 
     def test_canonical_tip_uses_the_existing_status_fact(self):
         value = self.export(status={"canonical_sha": "a" * 40, "service": {"now": self.clock()}})
@@ -846,6 +940,144 @@ class PublisherCadence(unittest.TestCase):
                     )
                 self.assertEqual([(e.status, e.code) for e in raised], [(status, expected)])
                 self.assertIn(f"HTTP {status} {expected}", stderr.getvalue())
+
+
+class PublicationAlerts(unittest.TestCase):
+    """A publisher whose snapshots stop committing says so once, and once more when they commit again."""
+
+    def health(self, directory, clock, notifier):
+        return monitoring.PublicationHealth(
+            Path(directory) / "publisher-health.json", notifier, threshold=1800, clock=lambda: clock[0]
+        )
+
+    def test_one_alert_per_outage_survives_restarts_and_recovers_once(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()):
+            clock, notifier = [1000.0], Mock()
+            health = self.health(directory, clock, notifier)
+            health.record(True)
+            for _ in range(5):  # 25 minutes of rejected snapshots: below the threshold
+                clock[0] += 300
+                health.record(False, "HTTP 400 invalid_frame")
+            notifier.send.assert_not_called()
+            # A restart (or crash loop) keeps the streak.
+            health = self.health(directory, clock, notifier)
+            clock[0] += 300
+            state = health.record(False, "HTTP 400 invalid_frame")
+            notifier.send.assert_called_once()
+            marker, content = notifier.send.call_args.args
+            self.assertEqual(marker, "tauceti-queue-publication-failing-1000")
+            self.assertIn(marker, content)
+            self.assertIn("No snapshot has committed for 30 min", content)
+            self.assertIn("6 failed attempts in a row; last error: HTTP 400 invalid_frame", content)
+            self.assertIs(notifier.send.call_args.kwargs["reconcile"], True)
+            self.assertEqual(state["incident"], 1000)
+            clock[0] += 300
+            health.record(False, "HTTP 400 invalid_frame")
+            self.assertEqual(notifier.send.call_count, 1)
+            clock[0] += 300
+            state = health.record(True)
+            self.assertEqual(notifier.send.call_count, 2)
+            self.assertEqual(notifier.send.call_args.args[0], "tauceti-queue-publication-recovered-1000")
+            self.assertEqual(set(state), {"last_commit_at"})
+            self.assertEqual(json.loads((Path(directory) / "publisher-health.json").read_text()), state)
+            health.record(True)
+            self.assertEqual(notifier.send.call_count, 2)
+
+    def test_time_without_a_commit_counts_while_the_publisher_was_stopped(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()):
+            clock, notifier = [0.0], Mock()
+            self.health(directory, clock, notifier).record(True)
+            clock[0] = 7200
+            self.assertIn("incident", self.health(directory, clock, notifier).record(False, "OSError"))
+            self.assertIn("for 120 min", notifier.send.call_args.args[1])
+
+    def test_messages_are_queued_before_sending_and_retried_with_backoff(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()) as stderr:
+            clock, notifier = [0.0], Mock()
+            path = Path(directory) / "publisher-health.json"
+            seen = []
+            outcomes = iter([OSError("offline"), None, TypeError("bad reply"), None, None])
+
+            def send(marker, _content, *, reconcile, seen=seen):
+                # The message is on disk before the request, so a lost reply is reconciled, not lost.
+                seen.append((marker, [m["marker"] for m in json.loads(path.read_text())["outbox"]]))
+                outcome = next(outcomes)
+                if outcome:
+                    raise outcome
+
+            notifier.send.side_effect = send
+            health = self.health(directory, clock, notifier)
+            health.record(False, "HTTP 503 receiver_unavailable")
+            clock[0] = 1800
+            self.assertEqual(health.record(False, "HTTP 503 receiver_unavailable")["incident"], 0)
+            clock[0] = 1900  # within the retry backoff: no request
+            health.record(False, "HTTP 503 receiver_unavailable")
+            self.assertEqual(notifier.send.call_count, 1)
+            clock[0] = 2100
+            health.record(False, "HTTP 503 receiver_unavailable")
+            self.assertEqual(notifier.send.call_count, 2)
+            # The recovery fails to send; a new outage still opens its own incident and alert.
+            clock[0] = 2200
+            self.assertNotIn("incident", health.record(True))
+            for minute in range(1, 32):
+                clock[0] = 2200 + 60 * minute
+                health.record(False, "HTTP 400 invalid_frame")
+            self.assertEqual(health.state["incident"], 2200)
+            self.assertNotIn("outbox", health.state)
+            self.assertEqual(
+                [marker for marker, _ in seen],
+                [
+                    "tauceti-queue-publication-failing-0",
+                    "tauceti-queue-publication-failing-0",
+                    "tauceti-queue-publication-recovered-0",
+                    "tauceti-queue-publication-recovered-0",
+                    "tauceti-queue-publication-failing-2200",
+                ],
+            )
+            self.assertIn("alert delivery failed (OSError)", stderr.getvalue())
+            self.assertIn("alert delivery failed (TypeError)", stderr.getvalue())
+
+    def test_unconfigured_alerts_go_to_the_journal_and_a_damaged_record_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory, patch("sys.stderr", new=io.StringIO()) as stderr:
+            path = Path(directory) / "publisher-health.json"
+            path.write_text('{"failures": "broken", "failing_since": 5}')
+            clock = [0.0]
+            health = self.health(directory, clock, None)
+            self.assertEqual(health.state, {})
+            health.record(False, "ValueError")
+            clock[0] = 1800
+            self.assertIn("incident", health.record(False, "ValueError"))
+            self.assertNotIn("outbox", health.state)
+            self.assertIn("public queue publication is failing", stderr.getvalue())
+
+    def test_the_publish_loop_records_each_iteration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = Path(directory) / "token"
+            token.write_text("test-telemetry-only-token")
+            args = SimpleNamespace(
+                interval=10,
+                follow=True,
+                status_url="http://status",
+                database="unused",
+                worker_root=[],
+                public_repository=[],
+                output=None,
+                publish_url="https://receiver",
+                token_file=token,
+            )
+            stop = Mock()
+            stop.is_set.return_value = False
+            stop.wait.side_effect = [False, True]
+            publisher, health = Mock(), Mock()
+            publisher.publish.side_effect = [ValueError("rejected"), None]
+            health.record.side_effect = [AttributeError("advisory record broke"), None]
+            with (
+                patch.object(monitoring.urllib.request, "urlopen", return_value=io.BytesIO(b"{}")),
+                patch.object(monitoring, "project", return_value={}),
+                patch("sys.stderr", new=io.StringIO()),
+            ):
+                self.assertEqual(monitoring.run(args, stop, None, None, publisher, health), 0)
+            self.assertEqual([c.args for c in health.record.call_args_list], [(False, "ValueError"), (True, None)])
 
 
 def trim_one_batch_at_a_time(observation, budget):

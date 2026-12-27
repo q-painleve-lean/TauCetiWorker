@@ -1,32 +1,39 @@
 #!/usr/bin/env python3
 """Default inertness and qualified mixed admission over real local Git history."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import copy
 import dataclasses
 import hashlib
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from tauceti_tools import ci_candidate as cc
-from tauceti_tools.forge import GITHUB, Forge, RepositoryRef
+from tauceti_tools.forge import GITHUB, Forge, ForgeError, RepositoryRef
 
 from tauceti_queue.config import Config, load, validate
 from tauceti_queue.fakes import FakeGitHub, make_controller
 from tauceti_queue.mixed_identity import SourceNumber, from_source_pr
 from tauceti_queue.mixed_profile import MixedProfile
 from tauceti_queue.mixed_sources import MixedSources, NativePoller
+from tauceti_queue.signers import Signers
 from tauceti_queue.store import dumps, loads
 
 
 class Decision:
     revision = "fixture-policy"
+    signers = Signers.unchecked()
 
     def evaluate(self, snapshot):
         ok = snapshot.pull.state == "open" and not snapshot.pull.draft and "hold" not in snapshot.pull.labels
@@ -34,12 +41,30 @@ class Decision:
         return result, dumps({"kind": "fixed approval"}), {"kind": "admission_policy"}, {}, {}
 
 
+class Listed(Decision):
+    """Approves while `reviewer` signs, and names the listing that decided, as the real policy does."""
+
+    def __init__(self, signers):
+        self.signers = signers
+
+    def evaluate(self, snapshot):
+        logins = self.signers.current()
+        ok = "reviewer" in logins
+        result = {"merge": ok, "review_safe": ok, "reason": "fixture policy", "recovery_heads": []}
+        evidence = {"kind": "admission_policy", "signers": self.signers.named(logins)}
+        return result, dumps({"kind": "fixed approval"}), evidence, {}, {}
+
+
 class NativeFake(FakeGitHub):
     def list_open_pull_requests(self, repo, *, review_app_id=0, **kwargs):
         # Like the Forgejo adapter, the listing carries each PR's listed-facts version.
         return [
             dataclasses.replace(
-                pull, admission={"discovery_version": self._discovery_version(self.fetch_pr(repo, pull.number))}
+                pull,
+                admission={
+                    "discovery_version": self._discovery_version(self.fetch_pr(repo, pull.number)),
+                    "labels": sorted(self.labels.get(pull.number, ())),
+                },
             )
             for pull in super().list_open_pull_requests(repo, review_app_id=review_app_id, **kwargs)
         ]
@@ -117,6 +142,69 @@ class Mixed(MixedFixture, unittest.TestCase):
             service.build_controller()
         self.assertIsNone(service.forgejo_poller)
         self.assertIsNone(service.controller.mixed)
+
+    def test_head_fetch_without_a_pull_ref_falls_back_to_the_exact_commit(self):
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls = []
+
+        def fetch(repo, specs):
+            calls.append(list(specs))
+            if specs[0].startswith("+refs/pull/"):
+                raise ForgeError("source Git operation failed")
+
+        self.native.fetch_refs = fetch
+        with patch("tauceti_queue.mixed_sources.chain.object_exists", side_effect=[False, False, True]):
+            self.assertTrue(registry.fetch_head(number, head))
+        self.assertEqual(calls, [["+refs/pull/7/head:refs/tauceti-queue/pulls/" + number.ref_key], [head]])
+
+    def test_stale_pull_ref_falls_back_to_the_head_branch_before_the_commit_id(self):
+        # Forgejo's refs/pull/N/head can lag the PR (decision 245); a fork PR's head is then only on
+        # the fork's branch, so a fetch by commit ID from the base repository would fail.
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls, present = [], {"present": False}
+
+        def fetch(repo, specs):
+            calls.append(list(specs))  # the stale pull ref arrives, but not at `head`
+
+        def fetch_pull_head(repo, n, sha, ref):
+            calls.append(("branch", repo, n, sha, ref))
+            present["present"] = True
+            return True
+
+        self.native.fetch_refs, self.native.fetch_pull_head = fetch, fetch_pull_head
+        with patch("tauceti_queue.mixed_sources.chain.object_exists", side_effect=lambda *_: present["present"]):
+            self.assertTrue(registry.fetch_head(number, head))
+        ref = "refs/tauceti-queue/pulls/" + number.ref_key
+        self.assertEqual(calls, [["+refs/pull/7/head:" + ref], ("branch", "team/Math", 7, head, ref)])
+
+    def test_a_head_branch_without_the_wanted_commit_is_not_success(self):
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls = []
+        self.native.fetch_refs = lambda repo, specs: calls.append(list(specs))
+        self.native.fetch_pull_head = Mock(return_value=True)  # fetched, but the branch moved on
+        with patch("tauceti_queue.mixed_sources.chain.object_exists", return_value=False):
+            self.assertFalse(registry.fetch_head(number, head))
+        self.native.fetch_pull_head.assert_called_once()
+        self.assertEqual(calls[-1], [head])
+
+    def test_failed_head_branch_fetch_still_tries_the_exact_commit(self):
+        registry = self.registry()
+        number, head = registry.number(7), "d" * 40
+        calls = []
+        self.native.fetch_refs = lambda repo, specs: calls.append(list(specs))
+        for failure in (ForgeError("source Git operation failed"), ValueError("invalid head branch")):
+            calls.clear()
+            self.native.fetch_pull_head = Mock(side_effect=failure)
+            with (
+                self.subTest(failure=failure),
+                patch("tauceti_queue.mixed_sources.chain.object_exists", side_effect=[False, False, False, True]),
+                self.assertLogs("tauceti_queue.mixed_sources", "WARNING"),
+            ):
+                self.assertTrue(registry.fetch_head(number, head))
+            self.assertEqual(calls[-1], [head])
 
     def test_number_identity_survives_database_json_copy_and_recreation(self):
         number = SourceNumber(1, self.native_id)
@@ -370,6 +458,33 @@ class Mixed(MixedFixture, unittest.TestCase):
         poller.withdraw(99, None)
         self.assertEqual(poller.state.get(99)["cancelled_head_sha"], "*")
 
+    def test_a_native_approval_stands_only_under_the_listing_that_decided_it(self):
+        listing = [["reviewer"]]
+        signers = Signers(lambda: listing[0], label="test", clock=self.clock)
+        self.native.admission_policy = Listed(signers)
+        registry = self.registry()
+        head = self.native.create_pr(1, {"Native.lean": "native\n"})
+        poller = NativePoller(registry, self.controller)
+        self.assertEqual(poller.run_once()["approved"], 1)
+        self.assertTrue(poller.is_current(1, head))
+        self.clock.advance(700)  # past the refresh interval; the full listing is not due
+        listing[0] = ["new-reviewer"]
+        signers.current()
+        self.assertFalse(poller.is_current(1, head))
+        self.assertEqual(poller.run_once()["listed"], 0)
+        self.assertEqual(self.controller.input_for(self.native_id.repository.key, 1)["state"], "cancelled")
+
+        # A team that cannot be listed holds every PR: the observation says so, with the cause.
+        def unlisted():
+            raise RuntimeError("the queue's Forgejo account cannot see team TauCetiProject/reviewers")
+
+        signers._fetch = unlisted
+        self.clock.advance(3601)
+        observed = poller.run_once()["signers"]
+        self.assertEqual((observed["label"], observed["listed"]), ("test", False))
+        self.assertIn("cannot see team", observed["error"])
+        self.assertEqual(self.controller.store.get_setting("state:forgejo_observation")["signers"], observed)
+
     def test_native_listing_runs_once_per_approval_poll_interval_and_evaluations_continue(self):
         registry = self.registry()
         poller = NativePoller(registry, self.controller)
@@ -409,6 +524,18 @@ class Mixed(MixedFixture, unittest.TestCase):
 
     def native_input(self):
         return self.controller.input_for(self.native_id.repository.key, 1)
+
+    def test_sprint_mode_reads_native_labels_from_the_listing(self):
+        poller, head = self.native_approved()
+        self.controller.set_setting("sprint_label", "grh", "operator")
+        self.controller.tick()
+        self.assertEqual(self.native_input()["state"], "waiting", "not labelled: it waits")
+        self.native.labels[1] = {"GRH"}
+        poller.request_discovery()
+        poller.run_once()
+        self.assertEqual(json.loads(self.native_input()["labels"]), ["grh"])
+        self.controller.tick()
+        self.assertEqual(self.native_input()["state"], "inserted", self.controller._reasons)
 
     def test_native_insertion_reads_the_pr_once_more_and_inserts_it_unchanged(self):
         poller, head = self.native_approved()
@@ -562,6 +689,208 @@ class Mixed(MixedFixture, unittest.TestCase):
         self.clock.advance(registry.poll_seconds)
         poller.run_once()
         self.assertEqual(poller._comments_since, newest - 120)
+
+    def test_a_forgejo_authors_self_tested_comment_is_applied_once_by_the_queue(self):
+        from tauceti_queue.forgejo_source import NativePullRequest
+        from tauceti_queue.mixed_sources import self_tested_command
+
+        self.assertIs(self_tested_command("Verified locally.\r\nself-tested  \n"), True)
+        self.assertIs(self_tested_command("self-tested\n-self-tested"), False)
+        self.assertIsNone(self_tested_command(" self-tested\nSelf-tested\nself-tested please"))
+        registry, poller, recent_calls = self.recent_fixture()
+        self.controller.set_setting("publication_enabled", True, "fixture")
+        feed = []
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), 0.0, True)
+        plain = self.native.fetch_pr
+        self.native.fetch_pr = lambda repo, number: NativePullRequest(
+            **dataclasses.asdict(plain(repo, number)), author_id=7
+        )
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+
+        def comment(id, user, body, created="2026-11-19T04:30:00Z", updated=None):
+            return (
+                1,
+                {"id": id, "user": {"id": user}, "body": body, "created_at": created, "updated_at": updated or created},
+            )
+
+        feed[:] = [
+            comment(60, 8, "self-tested"),  # not the PR's author
+            comment(61, 7, "Verified.\nself-tested\n"),
+            # An edit to a comment from before the feed's window is not a new request.
+            comment(62, 7, "-self-tested", created="2026-11-01T00:00:00Z", updated="2026-11-19T04:31:00Z"),
+        ]
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["self_tested_requests"], 2)
+        self.controller.tick()
+        self.assertIn("self-tested", self.native.labels[1])
+        results = {
+            loads(e["payload"])["comment_id"]: e["result"]
+            for e in self.controller.store.rows("outbox", {"kind": "self_tested_request"})
+        }
+        self.assertEqual(results, {60: "not-author", 61: "self-tested"})
+        # Read again (the feed's margin, or after a restart): no second request.
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["self_tested_requests"], 0)
+        feed[:] = [comment(63, 7, "-self-tested", created="2026-11-19T05:00:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        self.assertNotIn("self-tested", self.native.labels[1])
+        feed[:] = [
+            # A scoreboard is never a command, even from the PR's author.
+            comment(64, 7, "<!--tauceti-scoreboard-->\nself-tested"),
+            # A recent comment edited since posting: the command may be the edit's, so it is not one.
+            comment(65, 7, "self-tested", created="2026-11-19T05:01:00Z", updated="2026-11-19T05:02:00Z"),
+        ]
+        self.clock.advance(registry.poll_seconds)
+        self.assertNotIn("self_tested_requests", poller.run_once()["comment_feed"])
+        # A request the feed finds after a newer one is superseded by it, whatever order they run in.
+        feed[:] = [comment(67, 7, "-self-tested", created="2026-11-19T05:10:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        feed[:] = [comment(66, 7, "self-tested", created="2026-11-19T05:05:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        self.assertNotIn("self-tested", self.native.labels[1])
+        results = {
+            loads(e["payload"])["comment_id"]: e["result"]
+            for e in self.controller.store.rows("outbox", {"kind": "self_tested_request"})
+        }
+        self.assertEqual((results[66], results[67]), ("superseded", "already-unlabelled"))
+
+    def test_forgejo_queue_commands_run_once_with_the_commenter_s_forgejo_permission(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        for key, value in (
+            ("publication_enabled", True),
+            ("forgejo_commands_enabled", True),
+            ("command_replies_enabled", True),
+            ("forgejo_admission_enabled", True),
+        ):
+            self.controller.set_setting(key, value, "fixture")
+        feed = []
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), 0.0, True)
+        permissions = {7: "read", 8: "write", 9: "admin"}
+        lookups = []
+
+        def repository_permission(login, repo=None, *, actor_id=None):
+            lookups.append((login, actor_id))
+            return permissions.get(actor_id, "none")
+
+        self.native.repository_permission = repository_permission
+
+        class Unreviewed(Decision):  # the review policy alone does not admit it
+            def evaluate(self, snapshot):
+                result, *rest = super().evaluate(snapshot)
+                return ({**result, "merge": False, "review_safe": False}, *rest)
+
+        self.native.admission_policy = Unreviewed()
+        head = self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+
+        def comment(id, user, body, created="2026-11-19T04:30:00Z", updated=None):
+            row = {"id": id, "user": {"id": user, "login": f"u{user}"}, "body": body}
+            return 1, {**row, "created_at": created, "updated_at": updated or created}
+
+        feed[:] = [
+            comment(70, 7, "gerat r+"),  # read access only: refused
+            comment(71, 8, "Looks good.\ngerat r+"),  # write access: approves
+            comment(72, 4, "gerat r+"),  # the queue's own account: ignored
+            comment(73, 8, "gerat r-", created="2026-11-19T04:31:00Z", updated="2026-11-19T04:32:00Z"),  # edited
+            comment(74, 8, "<!--tauceti-scoreboard-->\ngerat r+"),  # a scoreboard is never a command
+            comment(75, 8, "bors is slow today"),  # prose
+        ]
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["queue_commands"], 2)
+        self.controller.tick()
+        replies = {c["marker"]: c["body"] for c in self.native.comments if c["marker"].startswith("reply ")}
+        self.assertEqual(list(replies), ["reply issue_comment:70"])
+        self.assertIn("Permission denied", replies["reply issue_comment:70"])
+        row = self.controller.input_for(self.native_id.repository.key, 1)
+        self.assertEqual((row["head_sha"], row["reviewer"]), (head, "u8"))
+        evidence = loads(row["evidence"])
+        self.assertEqual(
+            (evidence["kind"], evidence["actor_id"], evidence["command"]), ("issue_comment", 8, "gerat r+")
+        )
+        self.assertEqual(sorted({actor for _, actor in lookups}), [7, 8], "permission is read by account ID")
+        # Read again (the feed's margin, or after a restart): nothing runs twice.
+        self.clock.advance(registry.poll_seconds)
+        self.assertEqual(poller.run_once()["comment_feed"]["queue_commands"], 0)
+        # A `bors` command still works, and its reply says to use `gerat`.
+        self.assertEqual(self.controller.input_for(self.native_id.repository.key, 1)["state"], "inserted")
+        feed[:] = [comment(76, 8, "bors r-", created="2026-11-19T05:00:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        reply = next(c["body"] for c in self.native.comments if c["marker"].startswith("reply issue_comment:76"))
+        # The approval entered staging on the tick that ran it, so the withdrawal is refused.
+        self.assertTrue(
+            reply.startswith(":-1: bors did not run `bors r-`: this pull request is in staging batch"), reply
+        )
+        self.assertIn("https://ci-data.taucetiproject.org/queue/pr/1?forge=forgejo", reply)
+        self.assertIn("use `gerat` instead of `bors`", reply)
+        # With the setting off, comments are not read as commands at all.
+        self.controller.set_setting("forgejo_commands_enabled", False, "fixture")
+        feed[:] = [comment(77, 9, "gerat r+", created="2026-11-19T05:10:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        self.assertNotIn("queue_commands", poller.run_once()["comment_feed"])
+
+    def test_a_retried_forgejo_command_neither_undoes_a_newer_one_nor_runs_twice(self):
+        registry, poller, recent_calls = self.recent_fixture()
+        for key in ("publication_enabled", "forgejo_commands_enabled", "forgejo_admission_enabled"):
+            self.controller.set_setting(key, True, "fixture")
+        feed = []
+        self.native.list_recent_comments = lambda repo, *, since, **kw: (list(feed), 0.0, True)
+        failures = {"permission": 1, "reply": 0}
+
+        def repository_permission(login, repo=None, *, actor_id=None):
+            if failures["permission"]:
+                failures["permission"] -= 1
+                raise RuntimeError("transient permission failure")
+            return "write"
+
+        self.native.repository_permission = repository_permission
+        self.native.create_pr(1, {"One.lean": "one\n"})
+        self.updated[1] = "2026-11-19T04:00:00Z"
+        poller.run_once()
+
+        def comment(id, body, created):
+            row = {"id": id, "user": {"id": 8, "login": "u8"}, "body": body}
+            return 1, {**row, "created_at": created, "updated_at": created}
+
+        feed[:] = [comment(80, "gerat p=5", "2026-11-19T04:30:00Z"), comment(81, "gerat p=1", "2026-11-19T04:31:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()  # 80 fails its permission read; 81 runs
+        self.clock.advance(3600)
+        self.controller.tick()  # 80 retries: 81 is newer and has run
+        results = {
+            loads(e["payload"])["comment_id"]: e["result"]
+            for e in self.controller.store.rows("outbox", {"kind": "queue_command"})
+        }
+        self.assertEqual(results[80], "superseded")
+        # Effects started, then the reply failed: the retry does not run the command again.
+        plain = self.native.post_comment
+
+        def flaky(*args, **kwargs):
+            if failures["reply"]:
+                failures["reply"] -= 1
+                raise RuntimeError("transient reply failure")
+            return plain(*args, **kwargs)
+
+        self.native.post_comment = flaky
+        failures["reply"] = 1
+        feed[:] = [comment(82, "gerat ping", "2026-11-19T05:00:00Z")]
+        self.clock.advance(registry.poll_seconds)
+        poller.run_once()
+        self.controller.tick()
+        self.clock.advance(3600)
+        self.controller.tick()
+        entry = self.controller.store.row("outbox", {"key": f"queue-command:{self.native_id.repository.key}:82"})
+        self.assertEqual((entry["state"], entry["result"]), ("done", "already-run"))
 
     def test_native_insertion_rejudges_a_review_no_listing_or_feed_reported(self):
         poller, head = self.native_approved()
@@ -1143,6 +1472,37 @@ class MixedExecution(MixedFixture, unittest.TestCase):
         self.assertEqual(self.native_repo.main_sha(), tip)
         self.assertFalse(restarted.setting("forgejo_admission_enabled"))
 
+    def test_a_repair_outside_the_native_path_policy_is_rejected_at_submission(self):
+        from tauceti_queue.fakes import Resolution, ScriptedAgent
+
+        self.start_mixed()
+        self.native.admission_policy.prefix = "Math/"
+        self.native.admission_policy.allow_files = ("Github.lean", "Native.lean")
+        batch = self.controller._head()
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        self.github.admins.add("reviewer")
+        task = self.controller.claim_task("repair-worker", "reviewer", mixed_capable=True)
+        self.assertEqual(task.task_id, task_id)
+        github_pr = self.controller.repository + "#17"
+        for control in (".github/workflows/ci.yml", "lakefile.toml"):
+            agent = ScriptedAgent(
+                "repair-worker",
+                "reviewer",
+                self.repo,
+                self.root / f"repair-{control.replace('/', '-')}",
+                lambda task, control=control: {
+                    github_pr: Resolution({"Github.lean": "repaired\n", control: "edited\n"})
+                },
+            )
+            result = self.controller.submit_task(task_id, task.claim_token, agent.produce(task))
+            self.assertFalse(result.accepted, control)
+            self.assertEqual(result.reason, "invalid-chain")
+            self.assertEqual([v["code"] for v in result.violations], ["source-ci-scope"])
+        self.assertEqual(self.controller._head()["version"], batch["version"])
+        agent.script = lambda task: {github_pr: Resolution({"Github.lean": "repaired\n"})}
+        result = self.controller.submit_task(task_id, task.claim_token, agent.produce(task))
+        self.assertTrue(result.accepted, result)
+
     def test_historical_recovery_does_not_block_new_accepted_heads(self):
         frozen = self.start_mixed()
         self.execution.add(frozen, classification="passed")
@@ -1554,6 +1914,186 @@ class MixedExecution(MixedFixture, unittest.TestCase):
         self.assertEqual(
             {m["number"]: m["provenance"] for m in self.controller._members(lane["id"])}, {17: "clean", 18: "edited"}
         )
+
+    # --- admin scope grants in ordinary batches (decision 344, lane off) ---------------------------
+
+    def approve_admin(self, number, files, *, login="admin", head_sha=None, merge_base=None):
+        """A GitHub PR a repository admin approved, as `commands.run_comment` records it."""
+        base = self.repo.main_sha()
+        head = self.github.create_pr(number, files)
+        evidence = {
+            "kind": "issue_comment",
+            "actor_login": login,
+            "actor_id": 5,
+            "created_at": "2026-12-06T00:00:00Z",
+            "comment_id": 900 + number,
+            "head_sha": head_sha or head,
+            "merge_base_sha": merge_base or base,
+            "admin": True,
+            "command": "gerat r+",
+        }
+        self.github.user_ids[login] = 5
+        result = self.controller.approve(self.controller.repository, number, head, "admin", evidence=evidence)
+        self.assertTrue(result["accepted"], result)
+        return head
+
+    def grant_policy(self):
+        self.native.admission_policy.prefix = "Math/"
+        self.native.admission_policy.allow_files = ("Shared.lean",)
+        self.github.admins.add("admin")
+
+    def test_an_admin_approved_control_pr_joins_an_ordinary_batch_with_native_prs_and_lands(self):
+        self.grant_policy()
+        self.approve_admin(17, {"AGENTS.md": "agents\n", "Math/Github.lean": "github\n"})
+        self.approve_native(17, {"Math/Native.lean": "native\n"})
+        self.controller.tick()
+        head = self.controller._head()
+        self.assertEqual(sorted(self.sources(head)), [("forgejo", 17), ("github", 17)], self.controller._reasons)
+        self.assertEqual(head["lane"], "")
+        row = self.controller.input_for(self.controller.repository, 17)
+        evidence = loads(row["evidence"])
+        self.assertEqual(
+            (row["no_repair"], evidence["control_files"], evidence["control_paths"]), (1, True, ["AGENTS.md"])
+        )
+        self.assertIsNone(self.lane())
+        self.assertEqual(self.github.dispatches, [])
+        # Landing asks GitHub whether the approver's login still names the recorded admin account.
+        self.assertEqual(self.controller._scope_grant(row, live_admin=True), frozenset({"AGENTS.md"}))
+        self.github.user_ids["admin"] = 6
+        self.assertIsNone(self.controller._scope_grant(row, live_admin=True))
+        self.github.user_ids["admin"] = 5
+        [frozen] = self.execution.dispatches
+        self.execution.add(frozen, classification="passed")
+        self.clock.advance(60)
+        self.controller.tick()
+        self.controller.tick()
+        self.assertEqual(self.repo.main_sha(), frozen.request.head, self.controller._reasons)
+        self.assertEqual(self.repo.file_at("main", "AGENTS.md"), "agents\n")
+
+    def test_landing_refuses_a_granted_path_once_the_approver_is_no_longer_an_admin(self):
+        self.grant_policy()
+        self.approve_admin(17, {"AGENTS.md": "agents\n"})
+        self.approve_native(17, {"Math/Native.lean": "native\n"})
+        self.controller.tick()
+        [frozen] = self.execution.dispatches
+        # The admin cache still says yes; landing asks GitHub afresh.
+        self.assertTrue(self.controller._repository_admin("admin"))
+        self.github.admins.discard("admin")
+        self.execution.add(frozen, classification="passed")
+        self.clock.advance(60)
+        self.controller.tick()
+        self.controller.tick()
+        self.assertNotEqual(self.repo.main_sha(), frozen.request.head)
+        self.assertIsNone(self.repo.file_at("main", "AGENTS.md"))
+        attempt = self.controller._current_attempt(self.controller._head())
+        self.assertIn("source promotion refused", attempt["outcome_detail"])
+
+    def test_an_approval_of_another_head_merge_base_or_a_lakefile_grants_nothing(self):
+        self.grant_policy()
+        cases = {
+            18: dict(files={"AGENTS.md": "a\n"}, head_sha="1" * 40),
+            19: dict(files={"README.md": "r\n"}, merge_base="2" * 40),
+            20: dict(files={"lakefile.toml": "x\n"}),
+        }
+        for number, case in cases.items():
+            self.approve_admin(number, case.pop("files"), **case)
+        self.controller.tick()
+        for number in cases:
+            with self.subTest(number=number):
+                row = self.controller.input_for(self.controller.repository, number)
+                self.assertTrue(loads(row["evidence"])["control_files"])
+                self.assertIsNone(self.controller._scope_grant(row))
+        # Without a grant each one goes into a batch with no Forgejo member, whose GitHub CI checks the
+        # admin approval itself, and never shares a batch with a Forgejo PR.
+        self.approve_native(21, {"Math/Native.lean": "native\n"})
+        for _ in range(3):
+            self.controller.tick()
+        for batch in self.controller.store.rows("batches", {"state": ["open", "head"]}):
+            sources = {source for source, _ in self.sources(batch)}
+            self.assertFalse({"forgejo", "github"} <= sources, self.sources(batch))
+
+    def test_a_grant_never_covers_a_change_another_member_makes(self):
+        from tauceti_queue.fakes import Resolution, ScriptedAgent
+
+        self.grant_policy()
+        self.approve_admin(17, {"AGENTS.md": "agents\n"})
+        self.approve_native(17, {"Math/Native.lean": "native\n"})
+        self.controller.tick()
+        batch = self.controller._head()
+        self.assertEqual(len(self.controller._members(batch["id"])), 2, self.controller._reasons)
+        task_id = self.controller._create_task(batch, "repair", batch["base"], [], self.clock())
+        self.github.admins.add("reviewer")
+        task = self.controller.claim_task("repair-worker", "reviewer", mixed_capable=True)
+        self.assertEqual(task.task_id, task_id)
+        [native] = [m for m in task.members if m.source_pr != self.controller.repository + "#17"]
+        agent = ScriptedAgent(
+            "repair-worker",
+            "reviewer",
+            self.repo,
+            self.root / "repair-borrow",
+            lambda task: {native.source_pr: Resolution({"Math/Native.lean": "fixed\n", "README.md": "other\n"})},
+        )
+        result = self.controller.submit_task(task_id, task.claim_token, agent.produce(task))
+        self.assertFalse(result.accepted)
+        self.assertEqual([v["code"] for v in result.violations], ["source-ci-scope"])
+        agent.script = lambda task: {native.source_pr: Resolution({"Math/Native.lean": "fixed\n"})}
+        result = self.controller.submit_task(task_id, task.claim_token, agent.produce(task))
+        self.assertTrue(result.accepted, result)
+
+    def test_a_grant_covers_only_its_own_commit_exactly_as_approved(self):
+        from tauceti_queue import scope_grants
+        from tauceti_queue.fakes import run_git
+
+        clone = self.repo.clone
+        base = self.repo.main_sha()
+        approved = self.github.create_pr(17, {"AGENTS.md": "agents\n"})
+        other = self.github.create_pr(18, {"Math/Other.lean": "other\n"})
+        self.assertTrue(self.controller._fetch_head(17, approved) and self.controller._fetch_head(18, other))
+
+        def commit(parent, files, source_pr, accepted):
+            tree = parent
+            for path, text in files.items():
+                blob = run_git(clone, "hash-object", "-w", "--stdin", input=text)
+                index = self.root / "grant-index"
+                env = {"GIT_INDEX_FILE": str(index)}
+                run_git(clone, "read-tree", tree, env=env)
+                run_git(clone, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+                tree = run_git(clone, "write-tree", env=env)
+            message = f"m\n\nSource-PR: {source_pr}\nAccepted-Head: {accepted}\n"
+            return run_git(clone, "commit-tree", tree, "-p", parent, "-m", message)
+
+        repo = self.controller.repository
+        grants = {(f"{repo}#17", approved): frozenset({"AGENTS.md"})}
+        outside = lambda path: not path.startswith("Math/")  # noqa: E731
+
+        def problems(*steps):
+            tip = base
+            for files, number, accepted in steps:
+                tip = commit(tip, files, f"{repo}#{number}", accepted)
+            return scope_grants.violations(clone, base, tip, outside=outside, grants=grants)
+
+        self.assertEqual(problems(({"AGENTS.md": "agents\n"}, 17, approved)), [])
+        # Another member's commit cannot use #17's grant, even for the same path.
+        self.assertTrue(problems(({"Math/Other.lean": "other\n", "AGENTS.md": "agents\n"}, 18, other)))
+        # The granted member's commit must carry the approved content.
+        self.assertTrue(problems(({"AGENTS.md": "edited\n"}, 17, approved)))
+        # A head the grant does not name, or a path the approved PR does not change, is refused.
+        self.assertTrue(problems(({"AGENTS.md": "agents\n"}, 17, other)))
+        self.assertTrue(problems(({"AGENTS.md": "agents\n", "README.md": "r\n"}, 17, approved)))
+
+    def test_an_input_classified_before_its_paths_were_recorded_is_classified_again(self):
+        self.grant_policy()
+        self.native_head()
+        self.approve_admin(18, {"AGENTS.md": "agents\n"})
+        row = self.controller.input_for(self.controller.repository, 18)
+        evidence = loads(row["evidence"])
+        evidence["control_files"] = True
+        self.controller.store.update("inputs", {"id": row["id"]}, evidence=dumps(evidence), no_repair=1)
+        self.controller.tick()
+        row = self.controller.input_for(self.controller.repository, 18)
+        self.assertEqual(loads(row["evidence"])["control_paths"], ["AGENTS.md"])
+        self.assertEqual(row["state"], "inserted")
+        self.assertIsNotNone(self.controller._scope_grant(row))
 
     def test_turning_the_lane_off_stages_a_live_lane_batch_as_an_ordinary_one(self):
         self.enable_lane()
@@ -2017,6 +2557,141 @@ class MixedExecution(MixedFixture, unittest.TestCase):
         with patch("tauceti_queue.mixed_landing.synchronize", side_effect=remote_wait):
             self.controller._drain_entry(entry, self.clock())
         self.assertEqual(self.controller.store.row("outbox", {"id": entry["id"]})["state"], "done")
+
+
+class MixedSynchronizeErrors(unittest.TestCase):
+    """Main synchronization keeps a transport failure's step and cause, and its divergence refusal."""
+
+    TOKEN = "fixture-writer-token"
+
+    def setUp(self):
+        from tauceti_queue import mixed_landing
+
+        self.landing = mixed_landing
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.identity = cc.RepositoryIdentity(RepositoryRef(Forge("forgejo", "https://forge.example"), "team/Math"), 41)
+        with patch.object(mixed_landing, "credential", return_value=self.TOKEN):
+            self.writer = mixed_landing.MainWriter(self.identity, self.tmp.name, "/unused/token", 6)
+        self.old, self.new = "a" * 40, "b" * 40
+        self.registry = Mock(
+            primary="github",
+            branch="main",
+            clone=self.tmp.name,
+            native=Mock(_token="fixture-reader-token"),
+            native_main=self.writer,
+        )
+        self.registry.profile.forgejo = self.identity
+
+    def synchronize(self, *, ancestor=True, tips=None):
+        tips = tips or [{"github": self.new, "forgejo": self.old}, {"github": self.new, "forgejo": self.new}]
+        with (
+            patch.object(self.landing, "tips", side_effect=tips),
+            patch.object(self.landing.chain, "is_ancestor", return_value=ancestor),
+        ):
+            return self.landing.synchronize(self.registry)
+
+    def test_main_writer_reads_use_the_git_transport_timeout(self):
+        self.assertEqual(self.writer.client.timeout, self.landing.WRITER_TIMEOUT)
+        self.assertEqual(self.writer.timeout, self.landing.WRITER_TIMEOUT)
+        self.assertGreaterEqual(self.landing.WRITER_TIMEOUT, 120)
+
+    def test_a_timed_out_writer_request_names_its_step_and_cause(self):
+        with (
+            patch.object(self.writer.client._opener, "open", side_effect=TimeoutError("timed out")),
+            self.assertRaises(ForgeError) as raised,
+        ):
+            self.synchronize()
+        self.assertEqual(
+            str(raised.exception),
+            "Forgejo GET transport failed (TimeoutError: timed out) while checking the Forgejo main writer",
+        )
+
+    def test_a_transport_cause_never_carries_urls_or_tokens(self):
+        import urllib.error
+
+        leak = f"https://x-access-token:{self.TOKEN}@forge.example/team/Math.git refused {self.TOKEN}"
+        with (
+            patch.object(self.writer.client._opener, "open", side_effect=urllib.error.URLError(leak)),
+            self.assertRaises(ForgeError) as raised,
+        ):
+            self.synchronize()
+        message = str(raised.exception)
+        self.assertIn("(URLError: <url> refused <redacted>)", message)
+        self.assertNotIn(self.TOKEN, message)
+        self.assertNotIn("forge.example", message)
+        self.assertEqual(
+            self.landing.transport_cause(ForgeError("x"), ("fixture-reader-token",)), "", "no cause, no detail"
+        )
+        refused = ConnectionRefusedError(111, "Connection refused", "/secret/path")
+        self.assertEqual(
+            self.landing.transport_cause(self._raised_from_none(refused)),
+            "ConnectionRefusedError: [Errno 111] Connection refused",
+        )
+        command = ["git", "ls-remote", f"https://x:{self.TOKEN}@forge.example/team/Math.git"]
+        self.assertEqual(
+            self.landing.transport_cause(self._raised_from_none(subprocess.TimeoutExpired(command, 120))),
+            "TimeoutExpired: timed out after 120 s",
+        )
+
+    @staticmethod
+    def _raised_from_none(cause):
+        try:
+            try:
+                raise cause
+            except Exception:
+                raise ForgeError("Forgejo GET transport failed") from None
+        except ForgeError as error:
+            return error
+
+    def test_an_unobserved_promotion_keeps_its_type_and_the_read_cause(self):
+        from tauceti_tools.forge import AmbiguousWrite
+
+        def fast_forward(*args):
+            try:
+                raise self._raised_from_none(TimeoutError("timed out"))
+            except ForgeError:
+                raise AmbiguousWrite("source promotion outcome could not be observed") from None
+
+        with (
+            patch.object(self.writer, "check_actor"),
+            patch.object(self.writer, "fast_forward", side_effect=fast_forward),
+            self.assertRaises(AmbiguousWrite) as raised,
+        ):
+            self.synchronize()
+        self.assertEqual(
+            str(raised.exception),
+            "source promotion outcome could not be observed (TimeoutError: timed out)"
+            " while fast-forwarding Forgejo main",
+        )
+
+    def test_a_tip_read_failure_keeps_its_status_and_names_the_step(self):
+        error = ForgeError("Forgejo GET returned HTTP 502", status=502)
+        with self.assertRaises(ForgeError) as raised:
+            self.synchronize(tips=[error])
+        self.assertIs(raised.exception, error)
+        self.assertEqual(error.status, 502)
+        self.assertEqual(str(error), "Forgejo GET returned HTTP 502 while reading main tips")
+
+    def test_a_diverged_follower_is_refused_without_a_write(self):
+        with (
+            patch.object(self.writer, "check_actor") as check_actor,
+            patch.object(self.writer, "fast_forward") as fast_forward,
+            self.assertRaises(ValueError) as raised,
+        ):
+            self.synchronize(ancestor=False)
+        self.assertEqual(str(raised.exception), "Forgejo follower diverged or is ahead; preserve both histories")
+        check_actor.assert_not_called()
+        fast_forward.assert_not_called()
+
+    def test_a_confirmed_fast_forward_records_the_synchronized_main(self):
+        with (
+            patch.object(self.writer, "check_actor"),
+            patch.object(self.writer, "fast_forward", return_value=Mock(ok=True)) as fast_forward,
+        ):
+            result = self.synchronize()
+        fast_forward.assert_called_once_with("team/Math", "main", self.old, self.new)
+        self.assertEqual(result["main"], self.new)
 
 
 if __name__ == "__main__":

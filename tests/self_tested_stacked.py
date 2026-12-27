@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """A stacked PR labelled `self-tested` is review-ready without PR CI, like one on main."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import sys
 from pathlib import Path
 

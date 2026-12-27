@@ -10,6 +10,9 @@ path end-to-end, so attribute-name drift across textual versions is caught), the
 redraw, prefs persistence + env-override precedence, and the stale-survey load-token guard.
 Exit 0 = all checks pass, 1 = a failure."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import asyncio
 import json
 import os
@@ -244,6 +247,7 @@ def test_random_default():
             "prepare_checkout",
             "run_agent_host",
             "roadmap_areas",
+            "roadmap_core_areas",
             "ensure_fork",
             "claims_repo",
             "avoid_list",
@@ -251,6 +255,7 @@ def test_random_default():
     }
     orig_choice = tc.random.choice
     tc.work_units.fetch_ref = lambda *a, **k: True
+    tc.work_units.roadmap_core_areas = lambda: frozenset()
     tc.work_units.ensure_fork = lambda: "alice/TauCeti"  # do_roadmap forks before launching; stub it
     tc.work_units.claims_repo = lambda: "alice/TauCeti"
     tc.work_units.avoid_list = lambda *_args: "none"
@@ -308,12 +313,14 @@ def test_skip_edge_cases():
             "prepare_checkout",
             "run_agent_host",
             "roadmap_areas",
+            "roadmap_core_areas",
             "ensure_fork",
             "claims_repo",
             "avoid_list",
         )
     }
     tc.work_units.fetch_ref = lambda *a, **k: True
+    tc.work_units.roadmap_core_areas = lambda: frozenset()
     tc.work_units.ensure_fork = lambda: "alice/TauCeti"  # do_roadmap forks before launching; stub it
     tc.work_units.claims_repo = lambda: "alice/TauCeti"
     tc.work_units.avoid_list = lambda *_args: "none"

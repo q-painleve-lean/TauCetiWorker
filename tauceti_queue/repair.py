@@ -35,6 +35,7 @@ import datetime as dt
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -42,7 +43,7 @@ import time
 from pathlib import Path
 
 from tauceti_queue import chain as chain_tool
-from tauceti_queue import diagnostics, diff_guard, repair_sandbox, repair_tools
+from tauceti_queue import diagnostics, diff_guard, repair_agent_tools, repair_sandbox, repair_tools
 from tauceti_queue.mixed_identity import public
 
 DEFAULT_REPOSITORY = "TauCetiProject/TauCeti"
@@ -151,6 +152,8 @@ DIAGNOSTIC_KINDS = {
     "environment_linter": "lint",
 }
 LOCATION = re.compile(r"^(?P<path>\S+?\.lean):(?P<line>\d+):(?P<column>\d+):?\s*(?P<rest>.*)$", re.S)
+# Lake's errors for a module it could not read, which name no line (``diagnostics.parse_log``).
+UNLOCATED_REASONS = ("bad_import", "missing_source")
 
 
 def findings_from_diagnostics(entries: list | dict | None) -> dict:
@@ -189,6 +192,11 @@ def findings_from_diagnostics(entries: list | dict | None) -> dict:
         if kind == "prepare_errors":
             findings["prepare_errors"] = raw
             continue
+        if kind == "parallel_check":
+            findings["parallel_check"] = raw  # the head's parallel local check: no finding of its own
+            continue
+        if kind == "pre_rebased_chain":
+            continue  # the worker's input (`repair_task.seed_pre_rebased`), not a finding
         module = str(raw.get("module") or raw.get("path") or "")
         message = str(raw.get("message") or "")
         if kind == "conflict":
@@ -209,17 +217,22 @@ def findings_from_diagnostics(entries: list | dict | None) -> dict:
             continue
         family = DIAGNOSTIC_KINDS.get(kind)
         if family == "compiler":
-            entry = {"path": module, "line": raw.get("line", 0), "column": raw.get("column", 0), "message": message}
-            located = LOCATION.match(message)
-            if located and (
-                not module or located.group("path").endswith(module) or module.endswith(located.group("path"))
-            ):
+            # ``diagnostics.parse_log`` names the module (``TauCeti.A.B``) and the file (``path``): the
+            # prompt names the file, which is what ownership and the agent's edits are keyed on.
+            path = str(raw.get("path") or "")
+            path = path if path.endswith(".lean") else module
+            line = raw.get("line", raw.get("line_number", 0))
+            entry = {"path": path, "line": line, "column": raw.get("column", 0), "message": message}
+            located = LOCATION.match(message.removeprefix("error: "))
+            if located and (not path or located.group("path").endswith(path) or path.endswith(located.group("path"))):
                 entry.update(
-                    path=module or located.group("path"),
+                    path=path or located.group("path"),
                     line=int(located.group("line")),
                     column=int(located.group("column")),
-                    message=located.group("rest").strip(),
+                    message=re.sub(r"^error:\s*", "", located.group("rest").strip()),
                 )
+            if raw.get("reason") in UNLOCATED_REASONS:
+                entry["reason"] = raw["reason"]
             if entry not in findings["compiler_errors"]:
                 findings["compiler_errors"].append(entry)
             if module and module not in findings["failed_modules"]:
@@ -813,6 +826,14 @@ def link_shared_packages(worktree: Path, seed_packages: Path) -> None:
         else:
             shutil.rmtree(target)
     target.symlink_to(seed_packages)
+    # The sandbox binds a packages link's target only when the worker recorded it, outside the
+    # checkout and every bind (repair_sandbox.linked_packages), and only a target that may be shared
+    # at all: a parent worktree's `.lake/packages` is build state the parent's build could have
+    # replaced by a link elsewhere before this call.
+    record = repair_sandbox.packages_record(worktree)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    shared = Path(seed_packages)
+    record.write_text(f"{shared}\n" if repair_sandbox.shareable_packages(shared) else "")
 
 
 def lake_env(root: Path, base_env: dict | None = None, *, cache_root: Path | None = None) -> dict:
@@ -830,6 +851,8 @@ def lake_env(root: Path, base_env: dict | None = None, *, cache_root: Path | Non
     env["LAKE_CACHE_DIR"] = str((cache_root or root) / "lake-cache")
     env["LAKE_ARTIFACT_CACHE"] = "1"
     env["LAKE_RESTORE_ARTIFACTS"] = "1"
+    # The workers' own Mathlib cache: fetches run in the sandbox, which may write it (repair_sandbox).
+    env[repair_sandbox.MATHLIB_CACHE_VARIABLE] = str((cache_root or root) / "mathlib-cache")
     env.pop("TAUCETI_PR_CACHE_MISS", None)
     return env
 
@@ -973,6 +996,13 @@ def parse_lake_build_log(text: str) -> dict:
 
 
 MAPPING_MISSING = "outputs not found for revision"  # lake's message for a revision the service has no mapping for
+# The unaudited scope: the public service under `--repo <repository>-unaudited`, where a staging run whose
+# build passed but whose audits or lints failed publishes the outputs it built (TauCetiTools pr-build.yml,
+# publish-unaudited-candidate-cache). Candidate code built them in CI's sandbox and no audit passed on them,
+# so they have the repair cache's trust, not the public cache's: a fetch from here is a pool seed
+# (`_note_seed`), never exempt like a public one.
+UNAUDITED_SERVICE = "tauceti-unaudited"
+UNAUDITED_SUFFIX = "-unaudited"
 
 
 def _fetch_mapping(
@@ -997,10 +1027,20 @@ def _fetch_mapping(
     public = service == CACHE_SERVICE
     log = logdir / (f"cache-get-{revision[:12]}.log" if public else f"cache-get-{service}-{revision[:12]}.log")
     offset = log.stat().st_size if log.exists() else 0
-    argv = [*lake, "cache", "get", "--service", service, "--repo", repository, f"--rev={revision}"]
+    if service == UNAUDITED_SERVICE:
+        lake_service, scope = CACHE_SERVICE, repository + UNAUDITED_SUFFIX
+    else:
+        lake_service, scope = service, repository
+    argv = [*lake, "cache", "get", "--service", lake_service, "--repo", scope, f"--rev={revision}"]
     if mappings_only:
         argv.append("--mappings-only")
-    fetch = run_logged(argv, worktree, log, env=env, timeout=600 if mappings_only else 1800)
+    fetch = run_logged(
+        repair_sandbox.sandboxed_fetch(argv, worktree, env),
+        worktree,
+        log,
+        env=env,
+        timeout=600 if mappings_only else 1800,
+    )
     with log.open("rb") as handle:
         handle.seek(offset)
         text = handle.read().decode(errors="replace")
@@ -1017,6 +1057,31 @@ def _fetch_mapping(
     if fetch["reason"] and not public:
         fetch["reason"] = f"{service}: {fetch['reason']}"
     return fetch
+
+
+def _note_seed(env: dict, fetch: dict, worktree: Path) -> None:
+    """Record an online fetch in the batch pool's seed ledger (``repair_cache.record_seed``).
+
+    With candidate-writable packages every fetch is recorded, the public one included, since the fetch
+    loaded code candidate code may have written, which could fetch anything and print anything. With the
+    read-only seed only Lake itself runs and its output is the worker's to read: a repair-cache fetch is
+    recorded unless it found no mapping; a public one is not, since only trusted CI writes that cache."""
+    from tauceti_queue.repair_cache import record_seed, seeded_packages
+
+    packages = "seed" if seeded_packages(worktree, env) else "private"
+    if packages == "seed":
+        missing = not fetch.get("mapping_found") and "no published cache mapping" in str(fetch.get("reason"))
+        if fetch.get("service") == CACHE_SERVICE or missing:
+            return
+    record_seed(env, str(fetch["service"]), str(fetch["revision"]), packages=packages)
+
+
+def note_mathlib_fetch(env: dict, worktree: Path) -> None:
+    """Record Mathlib's ``lake exe cache get`` in the seed ledger: it runs the cache executable from the
+    worktree's packages, which candidate code may have rebuilt."""
+    from tauceti_queue.repair_cache import record_seed, seeded_packages
+
+    record_seed(env, "mathlib", "", packages="seed" if seeded_packages(worktree, env) else "private")
 
 
 def first_parent_ancestors(worktree: Path, revision: str, count: int) -> list[str]:
@@ -1068,6 +1133,73 @@ def _skipped_summary(attempts: list[dict], base: str) -> list[str]:
     return reasons
 
 
+def _warm_fetches(
+    worktree: Path,
+    warm: tuple[tuple[str, str], ...],
+    env: dict,
+    fetch_env: dict,
+    logdir: Path,
+    *,
+    repository: str,
+    lake: tuple[str, ...],
+) -> list[dict]:
+    """Every ``(service, revision)`` of ``warm``, without repeats, each restoring its outputs when it has a mapping."""
+    attempts: list[dict] = []
+    for service, revision in dict.fromkeys((service, revision) for service, revision in warm if revision):
+        fetch = _fetch_mapping(
+            worktree,
+            revision,
+            fetch_env,
+            logdir,
+            repository=repository,
+            lake=lake,
+            mappings_only=False,
+            service=service,
+        )
+        fetch["distance"] = None
+        attempts.append(fetch)
+        _note_seed(env, fetch, worktree)
+    return attempts
+
+
+def rewarm_unaudited(
+    worktree: Path,
+    artifacts: dict | None,
+    env: dict,
+    logdir: Path,
+    *,
+    repository: str,
+    lake: tuple[str, ...],
+) -> list[dict]:
+    """Ask the unaudited scope again for the warm revisions it had no outputs for when the task began.
+
+    The queue opens a repair as soon as staging reports its failure, while that run's publisher is
+    still uploading what it built (TauCetiTools pr-build.yml, publish-unaudited-candidate-cache), so
+    the task's first lookup usually misses. Asked again just before the verification build, which
+    starts long after, the same revision restores the failed attempt's outputs into the pool and the
+    build compiles only what the agent changed. Returns the fetches made (none when nothing missed).
+    """
+    missed = [
+        str(attempt["revision"])
+        for attempt in (artifacts or {}).get("warm_attempts") or ()
+        if attempt.get("service") == UNAUDITED_SERVICE and not attempt.get("mapping_found") and attempt.get("revision")
+    ]
+    if not missed:
+        return []
+    from tauceti_queue.repair_cache import downloads
+
+    with downloads(env) as fetch_env:
+        return _warm_fetches(
+            worktree,
+            tuple((UNAUDITED_SERVICE, revision) for revision in dict.fromkeys(missed)),
+            env,
+            fetch_env,
+            logdir,
+            repository=repository,
+            lake=lake,
+        )
+
+
 def prepare_artifacts(
     worktree: Path,
     base: str,
@@ -1115,41 +1247,50 @@ def prepare_artifacts(
     the agent edits, and rebase tasks build the resulting chain after replay.
 
     ``fetch=False`` is a batch tree a previous task built with the same toolchain and dependencies
-    (``repair_cleanup.adopt``): nothing is fetched, the tree's own ``.lake`` is the warm state and
-    Lake compiles what changed (``warm_tree``).
+    (``repair_cleanup.adopt``): the tree's own ``.lake`` is the warm state and Lake compiles what
+    changed (``warm_tree``), so there is no Mathlib cache, ``preferred`` or public fetch. The ``warm``
+    fetches still run: the tree holds only what its earlier tasks built, and a ``pre_rebase`` builds
+    nothing, so without them a ``prepare`` on the head's tip recompiles every module the head changed
+    although the head's tip is published (batch 1362, 2026-11-27). A warm miss only means Lake
+    compiles that module.
     """
     record: dict = {}
     seconds = 0.0
     reasons: list[str] = []
+    unmapped: str | None = None  # why no revision's mapping was restored, unless the unaudited scope has one
     from tauceti_queue.repair_cache import downloads
 
+    # The unaudited scope's fetches run last, in a download view of their own: Lake reads a revision map it
+    # already holds locally whatever the scope asked, so in a shared view a later repair or public lookup of
+    # the same revision would restore the unaudited map under a trusted service's name; and the pool keeps
+    # the records it already has for an input, so the repair and public records restored first win.
+    unaudited = tuple(item for item in warm if item[0] == UNAUDITED_SERVICE)
+    warm = tuple(item for item in warm if item[0] != UNAUDITED_SERVICE)
     if not fetch:
         record.update(warm_tree=True, cache_revision=None, cache_attempts=[], warm_attempts=[], warmed_from=[])
+        if warm:
+            with downloads(env) as fetch_env:
+                warm_attempts = _warm_fetches(worktree, warm, env, fetch_env, logdir, repository=repository, lake=lake)
+            record["warm_attempts"] = warm_attempts
+            record["warmed_from"] = [fetch["revision"] for fetch in warm_attempts if fetch["mapping_found"]]
+            seconds += sum(fetch["seconds"] for fetch in warm_attempts)
     else:
         with downloads(env) as fetch_env:
             if mathlib_cache:
                 deps = run_logged(
-                    [*lake, "exe", "cache", "get"], worktree, logdir / "cache-get-mathlib.log", fetch_env, 1800
+                    repair_sandbox.sandboxed_fetch([*lake, "exe", "cache", "get"], worktree, fetch_env),
+                    worktree,
+                    logdir / "cache-get-mathlib.log",
+                    fetch_env,
+                    1800,
                 )
                 record["mathlib_cache"] = deps
+                note_mathlib_fetch(env, worktree)
                 seconds += deps["seconds"]
                 if deps["rc"] != 0:
                     reasons.append(f"lake exe cache get exited {deps['rc']}")
-            warm_attempts: list[dict] = []
-            for service, revision in dict.fromkeys((service, revision) for service, revision in warm if revision):
-                fetch = _fetch_mapping(
-                    worktree,
-                    revision,
-                    fetch_env,
-                    logdir,
-                    repository=repository,
-                    lake=lake,
-                    mappings_only=False,
-                    service=service,
-                )
-                fetch["distance"] = None
-                warm_attempts.append(fetch)
-                seconds += fetch["seconds"]
+            warm_attempts = _warm_fetches(worktree, warm, env, fetch_env, logdir, repository=repository, lake=lake)
+            seconds += sum(fetch["seconds"] for fetch in warm_attempts)
             warmed = [fetch for fetch in warm_attempts if fetch["mapping_found"]]
             record["warm_attempts"] = warm_attempts
             record["warmed_from"] = [fetch["revision"] for fetch in warmed]
@@ -1177,6 +1318,7 @@ def prepare_artifacts(
                 fetch["distance"] = distance
                 attempts.append(fetch)
                 seconds += fetch["seconds"]
+                _note_seed(env, fetch, worktree)
                 if fetch["mapping_found"]:
                     break
             found = attempts[-1] if attempts[-1]["mapping_found"] else None
@@ -1189,14 +1331,30 @@ def prepare_artifacts(
             record["cache_service"] = found["service"] if found else None
             record["cache_skipped"] = _skipped_summary(attempts, base)
             if found is None:
-                reasons.append("; ".join(record["cache_skipped"]))
+                unmapped = "; ".join(record["cache_skipped"])
             if candidate:
                 own = _fetch_mapping(
                     worktree, candidate, fetch_env, logdir, repository=repository, lake=lake, mappings_only=True
                 )
                 own["published"] = own["mapping_found"]
+                _note_seed(env, own, worktree)
                 record["candidate_outputs_published"] = own
                 seconds += own["seconds"]
+    if unaudited:
+        restored = set(record.get("warmed_from") or ()) | {record.get("cache_revision")}
+        pending = tuple(item for item in unaudited if item[1] not in restored)
+        if pending:
+            with downloads(env) as fetch_env:
+                extra = _warm_fetches(worktree, pending, env, fetch_env, logdir, repository=repository, lake=lake)
+            seconds += sum(attempt["seconds"] for attempt in extra)
+            hits = [attempt for attempt in extra if attempt["mapping_found"]]
+            record["warm_attempts"] = [*(record.get("warm_attempts") or ()), *extra]
+            record["warmed_from"] = [*(record.get("warmed_from") or ()), *(attempt["revision"] for attempt in hits)]
+            if fetch and record.get("cache_revision") is None and hits:
+                record.update(cache_revision=hits[0]["revision"], cache_distance=None, cache_service=hits[0]["service"])
+                unmapped = None
+    if unmapped is not None:
+        reasons.append(unmapped)
     if build and not reasons:
         built = run_logged(
             repair_sandbox.sandboxed_lake([*lake, "build", "--iofail"], worktree, env),
@@ -1229,6 +1387,11 @@ GUARDS_FILE = "ci_git.py"  # the shared PR-level diff guards the check script ru
 EXPLANATION_FILE = "explanation.md"  # a conflict resolution's explanation, appended to the commit by the worker
 BUILD_FILE = repair_tools.BUILD_FILE  # builds only the named modules, one Lake build at a time
 SHELL_LIMIT_SECONDS = 2 * 3600  # a repair agent's foreground shell limit (the fleet's rounds default to an hour)
+# Seconds any one command a repair agent runs may take, builds excepted (``repair_agent_tools.unlimited``;
+# ``repair_task.RunnerConfig.command_limit``). Over two weeks of repair transcripts (37,193 agent commands),
+# the non-build commands' 99.9th percentile was under two minutes, and every one over ten minutes was a
+# runaway: whole-library scripts and imports, `git log -S` in Mathlib, unbounded `lake env lean`.
+COMMAND_LIMIT_SECONDS = 600
 MEMBER_STATES = ("replayed", "conflicting", "pending")
 
 HARD_RULES = (
@@ -1272,9 +1435,23 @@ class PromptContext:
     check_findings_known: bool = False  # cached artifacts fetched; CI already supplied the failures
     listings_path: Path | None = None  # where the member listings and the check script are written
     shell_limit: int = SHELL_LIMIT_SECONDS  # what the prompt says about the foreground shell limit
+    command_limit: int = COMMAND_LIMIT_SECONDS  # what it says about the limit on any other command; 0: none
     repair_context: object | None = None  # ``repair_context.compute``'s result: ownership, collisions and ripples
     pre_rebased: bool = False  # prepare: the chain is the batch's pre-rebase on the head's tip ``base``
     scope_failure_only: bool = False  # compilation passed; only the trusted scope-policy verdict failed
+
+
+def command_limit_sentence(seconds: float, builds: str | None = None) -> str:
+    """What the prompt says about the limit on each command that is not a build (empty without one);
+    ``builds`` names the build commands, by default `lake build` and the listings' scripts."""
+    if not seconds:
+        return ""
+    builds = builds or f"`lake build`, `{LISTINGS_DIR}/{BUILD_FILE}`, `check`, `check-findings`"
+    return (
+        f"The worker kills any other command after {seconds / 60:g} minutes, whatever the program (Python, a shell "
+        f"loop, `find`, `grep -r`, `lake env lean`): builds ({builds}) are the only long commands. For imports, "
+        f"{repair_agent_tools.IMPORT_QUERIES}; do not write scripts that walk, parse or import the whole library. "
+    )
 
 
 def _pr_list(prs: list[int]) -> str:
@@ -1411,8 +1588,7 @@ def member_records(
     return records
 
 
-CHECK_SCRIPT = '''#!/usr/bin/env python3
-"""Check the repaired chain in this worktree: prints the first problem, or `ok`.
+CHECK_SCRIPT = '''"""Check the repaired chain in this worktree: prints the first problem, or `ok`.
 
 Written by the queue's repair worker; it verifies what the queue's own validation will: a linear
 chain on the target commit, one commit per recorded member in the recorded order, the `Source-PR:`
@@ -1420,7 +1596,7 @@ and `Accepted-Head:` trailers and the ` (#N)` subject suffix kept, every origina
 as a prefix of the new one, no rebase in progress and a clean working tree; then what staging's
 member review-size policy will: each member's commit against its parent within the caps.
 """
-import json
+{guard}import json
 import re
 import subprocess
 import sys
@@ -1543,7 +1719,9 @@ print("ok")
 
 
 def check_script(target: str, repository: str) -> str:
-    return CHECK_SCRIPT.format(target=target, repository=repository)
+    return repair_tools.interpreter_line() + CHECK_SCRIPT.format(
+        target=target, repository=repository, guard=repair_tools.interpreter_guard()
+    )
 
 
 def resolving(context: PromptContext) -> bool:
@@ -1611,6 +1789,57 @@ def _owner_text(owners: list[int], chain: list[ChainCommit]) -> str:
     return " and ".join(named) + " modify this file"
 
 
+def _removal(clone: Path, parent: str, sha: str, path: str) -> str | None:
+    """How ``sha`` removed ``path`` against ``parent``: ``moved this file to `new` `` or ``deleted this
+    file``, or None when it did not remove it."""
+    out = git(clone, "diff-tree", "-r", "-M", "--name-status", "--no-commit-id", parent, sha, check=False)
+    for row in out.splitlines():
+        fields = row.split("\t")
+        if len(fields) == 3 and fields[0].startswith("R") and fields[1] == path:
+            return f"moved this file to `{fields[2]}`"
+        if len(fields) == 2 and fields[0] == "D" and fields[1] == path:
+            return "deleted this file"
+    return None
+
+
+def _missing_text(clone: Path, chain: list[ChainCommit], path: str) -> str:
+    """Who removed a module Lake found no source for: the last commit of the batch that moved or deleted
+    it, or else the commit of the batch's base that did, with the ownership text as a fallback."""
+    owners = owners_of(clone, chain, path)
+    for commit in reversed(chain):
+        if commit.pr is None or commit.pr not in owners:
+            continue
+        removal = _removal(clone, commit.parent, commit.sha, path)
+        if removal:
+            return f"PR #{commit.pr}'s commit `{commit.sha[:12]}` {removal}"
+    text = _owner_text(owners, chain)
+    if not chain:
+        return text
+    base = chain[0].parent
+    found = git(clone, "log", "-1", "--diff-filter=D", "--format=%H%x00%s", base, "--", path, check=False).strip()
+    if "\x00" not in found:
+        return text
+    sha, subject = found.split("\x00", 1)
+    removal = _removal(clone, f"{sha}^", sha, path) if sha else None
+    if removal:
+        return f"{text}; the base's commit `{sha[:12]}` ({subject[:120]}) {removal}, below this batch"
+    return text
+
+
+def compiler_error_line(clone: Path, chain: list[ChainCommit], error: dict) -> str:
+    """The prompt's line for a compiler error: its file, with the line and column when it has one, and
+    who modifies the file, or for a missing source who moved or deleted it."""
+    path = str(error.get("path") or "")
+    file = path if path.endswith(".lean") else module_to_path(path)
+    line = int(error.get("line") or 0)
+    where = f"{path}:{line}:{error.get('column', 0)}" if line else path
+    if error.get("reason") == "missing_source":
+        owner = _missing_text(clone, chain, file)
+    else:
+        owner = _owner_text(owners_of(clone, chain, file), chain)
+    return f"- `{where}` ({owner})"
+
+
 def _inline_listing(context: PromptContext, chain: list[ChainCommit], landed: dict[int, str | None]) -> list[str]:
     """The member listings in the prompt itself, for a prompt composed without a worktree to write
     the listings file into (the experiment's prompt preview)."""
@@ -1658,7 +1887,10 @@ CACHE_SENTENCE = (
     "this batch and the revisions near it, then the public cache); do not run `lake exe cache get`, "
     "`lake cache get` or any other cache fetch yourself. When the task replays a batch onto a queue head, the "
     "public cache has nothing for the target commit, which is not on `main` yet: that miss is expected and is not "
-    "a reason to stop. Proceed to build incrementally."
+    "a reason to stop. Proceed to build incrementally. `lake`, `lean` and `elan` run offline in the build "
+    "sandbox, from your current directory in this worktree: only the worktree and the toolchains are visible "
+    "and only `.lake` is writable, so keep scratch files under `.lake/`. Run them by name, never by a "
+    "toolchain path."
 )
 
 # The one sentence the prompt says about the worker's checks (``repair_audit``): a fact, not a request.
@@ -1668,11 +1900,53 @@ AUDIT_SENTENCE = (
 )
 
 
+def _pre_rebase_verification(context: PromptContext, check_command: str | None) -> list[str]:
+    """A pre-rebase's "Verifying locally" (decision 153, S1): scoped checks of the resolution only. The
+    chain is not built, checked or repaired as a whole until the batch is the head, on `main`, and the
+    head's tip below it may fail its own checks."""
+    lines = []
+    if check_command:
+        lines += [
+            f"`{check_command}` checks the commit's form: trailers kept, the original message a prefix of the new "
+            "one, a clean working tree. It prints the first problem, or `ok`. Run it before you finish.",
+            "",
+        ]
+    if context.listings_path is not None:
+        lines += [
+            f"Check the files you resolved with `{LISTINGS_DIR}/{BUILD_FILE} <Module.Name>`: it builds only those "
+            "modules. That is all the checking this task needs.",
+            "",
+        ]
+    if context.artifacts_cold:
+        lines += [
+            "The build is cold: the worker found no warm artifacts"
+            + (f" ({context.artifacts_reason})" if context.artifacts_reason else "")
+            + ", so a scoped build may take long. Build only the modules you touched.",
+            "",
+        ]
+    lines += [
+        "Do not run a whole-library `lake build`, the audits or the environment lint, and do not fix anything "
+        "outside the conflict: the worker submits this resolution without a whole-library build, and the batch is "
+        "built, checked and repaired once it is the head, on `main`. A failure in the head's own commits below "
+        "the prefix is the head's to fix, not this batch's.",
+        "",
+        CACHE_SENTENCE,
+        f"Run scoped checks in the foreground: shell commands have a {_hours_text(context.shell_limit)} limit. "
+        + command_limit_sentence(context.command_limit)
+        + "Do not use `--fail-fast`.",
+        "",
+        HARD_RULES,
+    ]
+    return lines
+
+
 def _verification_section(
     context: PromptContext, findings: dict, base_short: str, check_command: str | None
 ) -> list[str]:
     conflict = context.conflict if context.kind in REBASE_KINDS else None
     lines = ["", "## Verifying locally", ""]
+    if context.kind == "pre_rebase":
+        return lines + _pre_rebase_verification(context, check_command)
     if not context.worker_verifies and not resolving(context):
         lines += [
             "Fold fixups and finalize all commit-message explanations before the final whole-library build. "
@@ -1706,7 +1980,8 @@ def _verification_section(
             "",
             CACHE_SENTENCE,
             f"Run scoped checks in the foreground: shell commands have a {_hours_text(context.shell_limit)} limit. "
-            "Do not use `--fail-fast`.",
+            + command_limit_sentence(context.command_limit)
+            + "Do not use `--fail-fast`.",
             "",
             HARD_RULES,
             "",
@@ -1729,8 +2004,9 @@ def _verification_section(
     limit = _hours_text(context.shell_limit)
     foreground = (
         f"Long builds are fine to run in the foreground: shell commands have a {limit} limit, and if one times out, "
-        "rerun the same command in the same checkout, completed modules are kept."
-    )
+        "rerun the same command in the same checkout, completed modules are kept. "
+        + command_limit_sentence(context.command_limit)
+    ).rstrip()
     if context.artifacts_cold:
         modules = [
             m
@@ -1842,7 +2118,9 @@ def _rebase_sections(
         "commits your resolution and replays the rest of the batch itself; a later conflict is a separate request."
         + (
             f" The target is not `main`: `{base_short}` is what `main` becomes when the head lands, so this is the next "
-            "head's expected base, and the head's CI round may still change it."
+            "head's expected base, and the head's CI round may still change it. Resolve the textual conflict only: "
+            "the head's own commits below it are not yours to fix, and this batch is built and repaired once it is "
+            "the head, on `main`."
             if pre
             else ""
         )
@@ -2130,12 +2408,8 @@ def compose_prompt(context: PromptContext, findings: dict, chain: list[ChainComm
         lines.append("Compiler errors:")
         lines.append("")
         for error in findings["compiler_errors"]:
-            path = error.get("path") or ""
-            if path:
-                owners = owners_of(clone, chain, path)
-                lines.append(
-                    f"- `{path}:{error.get('line', 0)}:{error.get('column', 0)}` ({_owner_text(owners, chain)})"
-                )
+            if error.get("path"):
+                lines.append(compiler_error_line(clone, chain, error))
             else:
                 lines.append("- Build/verification diagnostic (no file path):")
             for text in str(error.get("message", "")).splitlines():
@@ -2144,37 +2418,11 @@ def compose_prompt(context: PromptContext, findings: dict, chain: list[ChainComm
     if findings["failed_modules"] and not findings["compiler_errors"]:
         lines.append("Modules CI failed to build: " + ", ".join(f"`{m}`" for m in findings["failed_modules"]) + ".")
         lines.append("")
-    if findings["duplicate_declarations"]:
-        lines.append("Audit findings (duplicate declarations across modules; the audit rejects a name declared twice):")
-        lines.append("")
-        for duplicate in findings["duplicate_declarations"]:
-            modules = [module_to_path(m) for m in duplicate["modules"]]
-            lines.append(
-                f"- `{duplicate['declaration']}` is declared in both "
-                + " and ".join(f"`{m}` ({_owner_text(owners_of(clone, chain, m), chain)})" for m in modules)
-            )
-        lines.append("")
-    if findings["import_collisions"]:
-        lines.append("Audit findings (import collisions):")
-        lines.append("")
-        for collision in findings["import_collisions"]:
-            module, other = module_to_path(collision["module"]), module_to_path(collision["other_module"])
-            lines.append(
-                f"- importing `{module}` ({_owner_text(owners_of(clone, chain, module), chain)}) "
-                f"failed: the environment already contains `{collision['declaration']}` from `{other}` "
-                f"({_owner_text(owners_of(clone, chain, other), chain)})"
-            )
-        lines.append("")
+    lines += audit_finding_lines(findings, chain, clone)
     if findings["lint"]["findings"] or findings["lint"]["report"]:
         lines.append("Lint findings (new violations against the grandfathered baselines; CI runs these lints):")
         lines.append("")
-        for finding in findings["lint"]["findings"]:
-            path = finding.get("path") or (
-                declaration_module(finding["declaration"]) if finding.get("declaration") else None
-            )
-            owners = owners_of(clone, chain, path) if path else []
-            where_text = f" in `{path}` ({_owner_text(owners, chain)})" if path else ""
-            lines.append(f"- linter `{finding.get('linter')}`: `{finding.get('declaration')}`{where_text}")
+        lines += lint_finding_lines(findings["lint"]["findings"], chain, clone)
         if findings["lint"]["report"]:
             lines.append("")
             lines.append("Lint report excerpt:")
@@ -2275,6 +2523,125 @@ def resolution_explanation_prompt(source_pr: str) -> str:
     )
 
 
+def lint_finding_lines(found: list[dict], chain: list[ChainCommit], clone: Path) -> list[str]:
+    """One line per lint finding: the linter, the declaration and the file with the member that owns it."""
+    lines = []
+    for finding in found:
+        path = finding.get("path") or (
+            declaration_module(finding["declaration"]) if finding.get("declaration") else None
+        )
+        owners = owners_of(clone, chain, path) if path else []
+        where_text = f" in `{path}` ({_owner_text(owners, chain)})" if path else ""
+        lines.append(f"- linter `{finding.get('linter')}`: `{finding.get('declaration')}`{where_text}")
+    return lines
+
+
+def audit_finding_lines(findings: dict, chain: list[ChainCommit], clone: Path) -> list[str]:
+    """The duplicate-declaration and import-collision findings, with the members that own their modules."""
+    lines = []
+    if findings["duplicate_declarations"]:
+        lines.append("Audit findings (duplicate declarations across modules; the audit rejects a name declared twice):")
+        lines.append("")
+        for duplicate in findings["duplicate_declarations"]:
+            modules = [module_to_path(m) for m in duplicate["modules"]]
+            lines.append(
+                f"- `{duplicate['declaration']}` is declared in both "
+                + " and ".join(f"`{m}` ({_owner_text(owners_of(clone, chain, m), chain)})" for m in modules)
+            )
+        lines.append("")
+    if findings["import_collisions"]:
+        lines.append("Audit findings (import collisions):")
+        lines.append("")
+        for collision in findings["import_collisions"]:
+            module, other = module_to_path(collision["module"]), module_to_path(collision["other_module"])
+            lines.append(
+                f"- importing `{module}` ({_owner_text(owners_of(clone, chain, module), chain)}) "
+                f"failed: the environment already contains `{collision['declaration']}` from `{other}` "
+                f"({_owner_text(owners_of(clone, chain, other), chain)})"
+            )
+        lines.append("")
+    return lines
+
+
+# Seconds one Lean elaboration the agent runs itself may take in a fix turn after the chain builds
+# (``repair_task.RunnerConfig.fix_lean_limit``, ``repair_agent_tools.LEAN_LIMIT_VARIABLE``).
+FIX_LEAN_LIMIT_SECONDS = 600
+
+
+def fix_lean_limit_note(seconds: float) -> str:
+    """What a fix turn after a passing build tells the agent about its Lean command limit."""
+    return (
+        "The chain already builds, and the worker reruns the whole-library build, lint and audit when you "
+        f"return, so this turn needs no whole-library check of your own. Each `lean`, `lake env` or `lake lean` "
+        f"you run here is stopped after {seconds / 60:g} minutes: do not import the whole library, build it, or "
+        "elaborate with `maxHeartbeats 0` to find a slow term. Use "
+        f"`{LISTINGS_DIR}/check-findings` (not limited) to recheck the findings and the modules you edit, keep "
+        "scratch files to the modules involved with a bounded `set_option maxHeartbeats`, and return when they "
+        "pass; the worker's lint is the whole-library check."
+    )
+
+
+def early_lint_prompt(
+    findings: dict,
+    chain: list[ChainCommit],
+    clone: Path,
+    *,
+    base: str,
+    whole_library: bool = False,
+    lean_limit: float | None = None,
+) -> str:
+    """The follow-up turn, in the agent's own session, with the early checks' findings
+    (`repair_audit.early_lint`): the chain builds, but the environment lint over the changed modules and
+    their neighbours (with the whole library imported when ``whole_library``), the whole-library
+    duplicate-declaration check, or the style and dot-notation lints on the changed files, reports these,
+    so the worker's full verification would fail on them.
+    ``lean_limit`` adds ``fix_lean_limit_note``: the turn's limit on each Lean command the agent runs."""
+    lint = findings["lint"]["findings"] or findings["lint"]["report"]
+    audit = audit_finding_lines(findings, chain, clone)
+    imported = ", with the whole library imported as in staging's lint," if whole_library else ","
+    lines = [
+        "The worker built the whole library from your chain, and it builds. Before its full verification, it ran "
+        "quick checks: staging's environment lint (`#lint`) on the modules this chain changes and the "
+        f"unchanged modules with simp lemmas that those adding simp lemmas import{imported} and the audit's "
+        "duplicate-declaration check over the whole library, and also the style and dot-notation lints on the files "
+        "this chain changes, including your own edits since the session started. They report these findings:",
+        "",
+    ]
+    if lint:
+        lines += ["Lint findings:", "", *lint_finding_lines(findings["lint"]["findings"], chain, clone)]
+        if findings["lint"]["report"]:
+            lines += ["", "Lint report excerpt:", "", *[f"    {text}" for text in findings["lint"]["report"][:40]]]
+        lines.append("")
+    lines += audit
+    lines += [
+        "They compile, so no build showed them. A style finding (such as a line over 100 characters) or a "
+        "dot-notation finding is usually in a line just edited; fix it at the reported line (`check-findings` "
+        "does not rerun those two lints, the full verification does). The environment lint and "
+        "duplicate findings usually come from two members together: a "
+        "`simpNF` finding often means one member's new `@[simp]` lemma now rewrites another simp lemma (its "
+        "left-hand side is no longer in simp normal form, or `simp` proves it from the other lemma), and a "
+        "duplicate declaration means two members declare the same name in different modules, which only "
+        "collides when the whole library is imported together. Fix each one in the commit of the member that "
+        "owns the reported declaration, or in the member that caused it when that is the better fix (for a "
+        "duplicate, keep one canonical declaration and import its module where the other was, or rename one), "
+        "with the same rules as before: keep every constituent commit, its message as a prefix and its "
+        "trailers, and append a concise explanation to each message whose content you change. They are also "
+        f"appended to `{LISTINGS_DIR}/errors.jsonl`, and `{LISTINGS_DIR}/check-findings` now runs these checks "
+        "on their modules and the modules you edit.",
+        "",
+        "A lint finding that says `LINTER FAILED` with a `(deterministic) timeout` (for example at `typeclass` "
+        "or `whnf`) can depend on what else is imported: with the whole library loaded there are more instances "
+        "and simp lemmas to try. `check-findings` imports only the modules it lints, so its pass does not show "
+        "that the whole-library lint accepts such a declaration; remove the cause (the costly instance search, "
+        "unfolding or simp set) rather than relying on that pass.",
+        "",
+        *([fix_lean_limit_note(lean_limit), ""] if lean_limit else []),
+        f"Then return your summary, with HEAD (detached) at the chain tip, still a linear chain on `{base[:12]}`, "
+        "and a clean working tree. The worker runs its full verification next, the whole-library lint included.",
+    ]
+    return "\n".join(lines)
+
+
 def explanation_prompt(unexplained: list[str], chain: list[ChainCommit], *, base: str | None = None) -> str:
     """Ask for missing explanations using the current result's commits and target base."""
     by_pr = {c.pr: c for c in chain if c.pr is not None}
@@ -2356,8 +2723,9 @@ def prepare_codex_home(root: Path) -> Path:
     return iso
 
 
-def prepare_claude_shell_env(config: Path) -> Path:
-    """Keep unattended Bash stdin at EOF, including commands with heredocs.
+def prepare_claude_shell_env(config: Path, guard: Path | None = None) -> Path:
+    """Keep unattended Bash stdin at EOF, including commands with heredocs, and source ``guard``
+    (``repair_agent_tools``' shell guard): Claude Code's Bash sources this file, not ``BASH_ENV``.
 
     Claude's native guard misses compound commands: anthropics/claude-code#84424.
     The CLI re-reads this file after cwd changes, so keep it in persistent config,
@@ -2368,6 +2736,8 @@ def prepare_claude_shell_env(config: Path) -> Path:
     try:
         with os.fdopen(fd, "w") as stream:
             stream.write("exec </dev/null\n")
+            if guard is not None:
+                stream.write(f". {shlex.quote(str(guard))}\n")
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
@@ -2387,6 +2757,17 @@ def isolation_env(
     for key in LAKE_ENV_KEYS:
         if env_lake and key in env_lake:
             changes[key] = env_lake[key]
+    # The agent's lake, lean and elan run in the build sandbox (repair_agent_tools), which also hides
+    # the worker's credential paths named here; the agent's own environment loses their variables.
+    from tauceti_queue import repair_agent_tools, repair_sandbox
+
+    changes[repair_sandbox.HIDDEN_VARIABLE] = os.pathsep.join(str(p) for p in repair_sandbox.credential_paths())
+    # The worker's Lean job cap, so the agent's builds take the same one (0: uncapped), or this task's
+    # narrower share of the host-wide budget (``repair_lean_budget.agent_jobs``).
+    from tauceti_queue import repair_lean_budget
+
+    changes[repair_sandbox.LEAN_JOBS_VARIABLE] = str(repair_lean_budget.agent_jobs(repair_sandbox.lean_jobs()) or 0)
+    changes.update(repair_agent_tools.agent_environment(root))
     changes["OPENAI_API_KEY"] = None
     if provider == "api":
         changes["CLAUDE_CONFIG_DIR"] = str(prepare_claude_config(root, credentials=False))
@@ -2402,7 +2783,9 @@ def isolation_env(
     if provider != "codex":
         # The host launcher supplies this through --settings, above project/user
         # settings and inherited CLAUDE_ENV_FILE; this private queue config owns it.
-        changes["TAUCETI_REPAIR_CLAUDE_ENV_FILE"] = str(prepare_claude_shell_env(Path(changes["CLAUDE_CONFIG_DIR"])))
+        changes["TAUCETI_REPAIR_CLAUDE_ENV_FILE"] = str(
+            prepare_claude_shell_env(Path(changes["CLAUDE_CONFIG_DIR"]), Path(changes["BASH_ENV"]))
+        )
     changes["GH_TOKEN"] = None
     changes["GITHUB_TOKEN"] = None
     changes["TAUCETI_QUEUE_TOKEN"] = None
@@ -2430,8 +2813,12 @@ def agent_environment(
     from tauceti_worker.agents import host_agent_launch
     from tauceti_worker.config import environment
 
-    # The prompt states SHELL_LIMIT_SECONDS; the launch must grant it rather than the default hour.
-    with environment(**isolation_env(root, env_lake), TAUCETI_SHELL_LIMIT_SECONDS=str(SHELL_LIMIT_SECONDS)):
+    # The prompt states SHELL_LIMIT_SECONDS and COMMAND_LIMIT_SECONDS; the launch must grant them.
+    with environment(
+        **isolation_env(root, env_lake),
+        TAUCETI_SHELL_LIMIT_SECONDS=str(SHELL_LIMIT_SECONDS),
+        **{repair_agent_tools.COMMAND_LIMIT_VARIABLE: str(COMMAND_LIMIT_SECONDS)},
+    ):
         argv, env, stdin_text = host_agent_launch(prompt, claude_profile())
     return argv, env, stdin_text
 

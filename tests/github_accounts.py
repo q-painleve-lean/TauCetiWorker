@@ -4,6 +4,9 @@
 All GitHub calls hit a temporary fake gh executable; no real credentials or network are used.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import dataclasses
 import json
 import os
@@ -70,6 +73,8 @@ with tempfile.TemporaryDirectory(prefix="tauceti-github-accounts-") as tmp:
         "TEST_GH_LOG": str(root / "gh.jsonl"),
         "TAUCETI_CONFIG_HOME": str(root / "config"),
         "TAUCETI_GITHUB_SHARED_DIR": str(root / "github-shared"),
+        # This environment replaces the isolated one, whose fixture accounts all review.
+        "TAUCETI_SCOREBOARD_SIGNERS": "*",
     }
     with patch.dict(os.environ, clean, clear=True):
         # An inherited token for Bob must not override a requested stored Alice credential.

@@ -1,5 +1,8 @@
 """Shared Mathlib: one read-only source tree per revision, one build per key, per-round views."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import concurrent.futures
 import contextlib
 import json
@@ -490,11 +493,90 @@ class SignatureTests(Fixture):
         self.pin(self.cwd, new_rev)
         self.assertNotEqual(key, self.key()[0])
 
+    def test_wrapper_install_path_does_not_split_the_key(self):
+        # Each fleet runtime (one per worker commit) installs the wrapper at its own path; chungus2
+        # held nine copies of one Mathlib, one per release (23 Dec).
+        keys = set()
+        for runtime in ("a" * 40, "b" * 40):
+            here = self.root / "worker-runtimes" / runtime
+            with patch.object(s, "HERE", here):
+                self.env.update(LAKE_OVERRIDE_LEAN="true", LEAN=str(here / "scripts/tauceti-lean"))
+                key, spec = self.key()
+            self.assertEqual(spec["options"]["LEAN"], s.LEAN_WRAPPER)
+            keys.add(key)
+        self.assertEqual(len(keys), 1)
+        # Another executable of the same name, or a bare name resolved through PATH, is hashed.
+        for other in ("/opt/other/tauceti-lean", "tauceti-lean"):
+            self.env["LEAN"] = other
+            key, spec = self.key()
+            self.assertNotIn(key, keys)
+            self.assertRegex(spec["options"]["LEAN"], "^[0-9a-f]{64}$")
+
     def test_lean_failure_is_unavailable(self):
         _, closure = self.attach()
         with patch.object(s, "run_process", return_value=subprocess.CompletedProcess([], 1, "", "no elan")):
             with self.assertRaisesRegex(s.Unavailable, "no elan"):
                 s.signature(self.cwd, self.env, closure)
+
+
+class PreparationTimeoutTests(Fixture):
+    """A Lean probe timeout under the real view() reaches activity as no progress (tauchonki, 15 Dec)."""
+
+    def outcome(self, probe, logdir):
+        from tauceti_worker import activity, agents
+
+        fixture_run = s.run_process.side_effect
+
+        def run(command, *args, **kwargs):
+            if command[:3] == ["lake", "env", "lean"]:
+                return probe(command)
+            return fixture_run(command, *args, **kwargs)
+
+        r = activity.Round("worker")
+        r.select("fix")
+        error = None
+        with (
+            patch.object(s, "capability", return_value=(True, "works")),
+            patch.object(s, "run_process", side_effect=run),
+        ):
+            try:
+                with agents._host_build_cache_context(
+                    self.cwd, self.env, logdir, lambda: s.view(self.cwd, self.env, logdir, self.extract)
+                ):
+                    self.fail("round started without shared Mathlib")
+            except agents.BuildCacheUnavailable as raised:
+                error = raised
+        self.assertIsNotNone(error)
+        r.finish(error)
+        with contextlib.closing(activity._connect()) as db, db:
+            activity._consume(db, [])
+            return error, db.execute("SELECT outcome FROM rounds WHERE id=?", (r.id,)).fetchone()[0]
+
+    def test_a_lean_probe_timeout_is_no_progress_and_a_refusal_stays_failed(self):
+        def timeout(command):
+            raise subprocess.TimeoutExpired(command, 120, output=b"", stderr=b"lake stalled")
+
+        error, outcome = self.outcome(timeout, self.root / "logs")
+        self.assertEqual(outcome, "no-progress")
+        self.assertTrue(error.timed_out)
+        detail = error.log_file.read_text()
+        self.assertIn("'lake', 'env', 'lean', '--version'", detail)
+        self.assertIn("lake stalled", detail)
+
+        # The log cannot be written (its directory is a file): still a no-progress deferral.
+        blocked = self.root / "not-a-directory"
+        blocked.write_text("")
+        error, outcome = self.outcome(timeout, blocked)
+        self.assertEqual(outcome, "no-progress")
+        self.assertIsNone(error.log_file)
+
+        # A genuine refusal: the toolchain probe exits nonzero.
+        def refused(command):
+            return subprocess.CompletedProcess(command, 1, "", "no elan")
+
+        error, outcome = self.outcome(refused, self.root / "logs")
+        self.assertEqual(outcome, "failed")
+        self.assertFalse(error.timed_out)
 
 
 class PublishTests(Fixture):
@@ -565,6 +647,42 @@ class PublishTests(Fixture):
             self.assertEqual(s.collect(self.pool), [])
             self.assertTrue(entry.exists())
         self.assertEqual(s.collect(self.pool), [str(entry)])
+
+    def test_wrapper_keyed_publication_reclaims_copies_keyed_by_wrapper_path(self):
+        self.env["LAKE_OVERRIDE_LEAN"] = "true"
+        legacy = []
+        for path in ("/runtime/a/scripts/tauceti-lean", "/runtime/b/scripts/tauceti-lean"):
+            self.env["LEAN"] = path
+            legacy.append(self.published()[0])
+        self.env["LEAN_CC"] = "clang-17"  # another build: never superseded
+        other = self.published()[0]
+        del self.env["LEAN_CC"]
+        self.env.pop("LEAN")
+        unset = self.published()[0]  # no LEAN at all: never superseded
+        # Without a wrapper-keyed entry, recent copies are kept: no copy replaces another.
+        self.assertEqual(s.collect(self.pool), [])
+        self.env["LEAN"] = str(s.HERE / "scripts/tauceti-lean")
+        with s.key_lock(self.P, legacy[1], exclusive=False):
+            current, _spec, _entry, hit, *_ = self.published()
+            self.assertFalse(hit)
+        entries = self.P / "entries"
+        # Publication removed the unleased copy; the leased one goes once its reader is done.
+        self.assertFalse((entries / legacy[0]).exists())
+        self.assertTrue((entries / legacy[1]).exists())
+        self.assertEqual(s.collect(self.pool), [str(entries / legacy[1])])
+        self.assertEqual(sorted(e.name for e in entries.iterdir()), sorted([current, other, unset]))
+        self.assertEqual(s.collect(self.pool), [])
+        self.assertEqual(self.downloads, 5)
+
+    def test_a_failed_wrapper_keyed_publication_keeps_existing_copies(self):
+        self.env.update(LAKE_OVERRIDE_LEAN="true", LEAN="/runtime/a/scripts/tauceti-lean")
+        legacy = self.published()[0]
+        self.env["LEAN"] = str(s.HERE / "scripts/tauceti-lean")
+        graph, closure = self.attach()
+        key, spec = s.signature(self.cwd, self.env, closure)
+        with s.key_lock(self.P, key), self.assertRaises(s.Unavailable):
+            s.publish(self.P, key, spec, graph, closure, self.env, self.root / "logs", lambda *a: 1)
+        self.assertTrue((self.P / "entries" / legacy).exists())
 
     def test_unbuilt_sources_age_out_but_never_under_a_reader(self):
         self.attach()
@@ -775,6 +893,41 @@ class PolicyTests(Fixture):
         with patch.object(s, "capability", return_value=(False, "enable user namespaces")):
             self.assert_blocked("enable user namespaces")
         self.assertEqual(self.downloads, 0)
+
+    def test_doctor_probes_the_pool_not_the_default_temporary_directory(self):
+        # In a container the default temporary directory is the container's own overlay, which
+        # cannot hold an overlay's upper, while the pool is on a volume that can (and conversely).
+        pool = self.root / "elsewhere" / "pool"
+        env = {"TAUCETI_SHARED_MATHLIB_ROOT": str(pool)}
+        with (
+            patch.object(s.platform, "system", return_value="Linux"),
+            patch.object(s.shutil, "which", return_value="/usr/bin/bwrap"),
+            patch.object(s, "capability", return_value=(True, "works")) as probe,
+        ):
+            self.assertEqual(s.pool_capability(env), (True, "works"))
+        probe.assert_called_once_with(pool)
+        self.assertTrue(pool.is_dir())
+        blocker = self.root / "file"
+        blocker.write_text("")
+        with (
+            patch.object(s.platform, "system", return_value="Linux"),
+            patch.object(s.shutil, "which", return_value="/usr/bin/bwrap"),
+            patch.object(s, "capability", side_effect=AssertionError("probed without a pool")),
+        ):
+            ok, reason = s.pool_capability({"TAUCETI_SHARED_MATHLIB_ROOT": str(blocker / "pool")})
+        self.assertFalse(ok)
+        self.assertIn("cannot create the shared Mathlib pool", reason)
+        # Without bubblewrap, or off Linux, the existing reason is reported and nothing is created.
+        missing = self.root / "untouched"
+        with (
+            patch.object(s.shutil, "which", return_value=None),
+            patch.object(s, "capability", return_value=(False, "install bubblewrap")) as probe,
+        ):
+            self.assertEqual(
+                s.pool_capability({"TAUCETI_SHARED_MATHLIB_ROOT": str(missing)}), (False, "install bubblewrap")
+            )
+        probe.assert_called_once_with()
+        self.assertFalse(missing.exists())
 
 
 class ViewTests(Fixture):
@@ -1005,6 +1158,28 @@ class ViewTests(Fixture):
         with s.key_lock(self.P, key, nonblocking=True):
             pass
         self.assertEqual(self.downloads, 0)
+
+    def test_eviction_during_verification_does_not_latch_integrity_stop(self):
+        key, spec, entry, *_ = self.published()
+        real_inventory = s.inventory
+
+        def evicted_mid_walk(build):
+            s._hide(self.P, key, entry)  # what _retire does before it waits for readers' leases
+            return real_inventory(build)
+
+        with patch.object(s, "inventory", side_effect=evicted_mid_walk):
+            with self.assertRaisesRegex(s.Unavailable, "evicted while it was being verified") as raised:
+                s.ready_entry(entry, key, spec)
+        self.assertNotIsInstance(raised.exception, s.IntegrityFailure)
+        self.assertFalse((self.pool / "safety-stop.json").exists())
+
+    def test_damaged_entry_still_latches_integrity_failure(self):
+        key, spec, entry, *_ = self.published()
+        victim = next(p for p in (entry / "build").rglob("*") if p.is_file())
+        os.chmod(victim.parent, 0o755)
+        victim.unlink()
+        with self.assertRaisesRegex(s.IntegrityFailure, "snapshot integrity failure"):
+            s.ready_entry(entry, key, spec)
 
     def test_mount_setup_failure_does_not_latch_integrity_stop(self):
         real_run = subprocess.run
@@ -1447,6 +1622,24 @@ class VersionCapTests(unittest.TestCase):
         s.set_round_purpose(repo)
         self.assertEqual(s._purpose(repo), {})
 
+    def test_rebase_round_on_an_automatic_bump_keeps_the_bumps_mathlib(self):
+        # Merging main into a bump keeps the bump's pin, so main's Mathlib would leave lake-guard
+        # refusing every build of the merged tree.
+        repo = self.repo_with_main("c" * 40)
+        self.manifest(repo, "b" * 40)  # the bump's newer pin, not in main's history
+        branch_manifest = (repo / "lake-manifest.json").read_bytes()
+        self.addCleanup(s.set_round_purpose, None)
+        s.set_round_purpose(repo, rebase=True, bump=True)
+        with s.rebase_target(repo, {"TAUCETI_SHARED_MATHLIB_ROOT": str(self.pool)}) as restore:
+            self.assertEqual((repo / "lake-manifest.json").read_bytes(), branch_manifest)
+            self.assertEqual((repo / "lean-toolchain").read_text(), "old-toolchain\n")
+            self.assertFalse((repo / "lakefile.toml").exists())
+            restore()
+        s.set_round_purpose(repo, rebase=True)
+        with s.rebase_target(repo, {"TAUCETI_SHARED_MATHLIB_ROOT": str(self.pool)}):
+            self.assertEqual(s._manifest_pin((repo / "lake-manifest.json").read_text()), "c" * 40)
+        self.assertEqual((repo / "lake-manifest.json").read_bytes(), branch_manifest)
+
     def test_repair_round_moves_to_mains_mathlib_only_when_its_pin_is_refused(self):
         main_pin = "c" * 40
         repo = self.repo_with_main(main_pin)
@@ -1569,11 +1762,65 @@ class VersionCapTests(unittest.TestCase):
         s.collect(self.pool, max_age=10**9)
         self.assertFalse(trash.exists())
 
+    def test_cap_eviction_tolerates_an_entry_collection_removed_first(self):
+        self.entry("k-old", "1" * 40, age=900)
+        self.entry("k-current", "2" * 40, age=10)
+        real = s._retire
+
+        def collected_first(base, name, path):
+            if name == "k-old":
+                s.remove_tree(path)  # collection (under ``gc``, not ``versions``) got there first
+            return real(base, name, path)
+
+        with patch.object(s, "_retire", side_effect=collected_first):
+            s.enforce_version_cap(self.P, "3" * 40, {"2" * 40}, {})
+        self.assertFalse((self.P / "entries" / "k-old").exists())
+
     def test_cap_evicts_the_oldest_allowed_version_when_all_are_allowed(self):
         older = self.entry("k-a", "1" * 40, age=900)
         newer = self.entry("k-b", "2" * 40, age=10)
         s.enforce_version_cap(self.P, "3" * 40, {"1" * 40, "2" * 40}, {})
         self.assertFalse(older.exists())
+        self.assertTrue(newer.exists())
+
+    def bump_pin(self, revision, age=0):
+        (self.pool / "bump-pins").mkdir(parents=True, exist_ok=True)
+        pin = self.pool / "bump-pins" / revision
+        pin.touch()
+        os.utime(pin, (time.time() - age,) * 2)
+
+    def test_the_newest_bump_pin_has_a_slot_of_its_own(self):
+        # After a bump lands: previous pin (unrebased PRs), current main, and the next bump PR.
+        previous, current, bump = "1" * 40, "2" * 40, "3" * 40
+        self.bump_pin(bump)
+        bump_entry = self.entry("k-bump", bump, age=900)  # least recently used of the three
+        previous_entry = self.entry("k-previous", previous, age=600)
+        current_entry = self.entry("k-current", current, age=10)
+        allowed = {previous, current, bump}
+        s.enforce_version_cap(self.P, previous, allowed, {})  # a round on the previous pin
+        s.enforce_version_cap(self.P, current, allowed, {})  # a round on main
+        self.assertTrue(all(e.exists() for e in (bump_entry, previous_entry, current_entry)))
+        s.enforce_version_cap(self.P, bump, allowed, {})  # the bump round itself
+        self.assertTrue(all(e.exists() for e in (bump_entry, previous_entry, current_entry)))
+        fourth = "4" * 40  # anything else still evicts the oldest counted version, never the bump
+        s.enforce_version_cap(self.P, fourth, allowed | {fourth}, {})
+        self.assertFalse(previous_entry.exists())
+        self.assertTrue(bump_entry.exists() and current_entry.exists())
+
+    def test_only_the_newest_recent_bump_pin_is_outside_the_cap(self):
+        older_bump, newer_bump, current = "1" * 40, "3" * 40, "2" * 40
+        self.bump_pin(older_bump, age=3600)
+        self.bump_pin(newer_bump)
+        self.bump_pin("5" * 40, age=s.BUMP_PIN_SECONDS + 1)  # expired: no slot
+        self.assertEqual(s._bump_slot(self.pool), newer_bump)
+        older = self.entry("k-older", older_bump, age=900)
+        newer = self.entry("k-newer", newer_bump, age=900)
+        self.entry("k-current", current, age=10)
+        s.enforce_version_cap(self.P, current, {older_bump, newer_bump, current}, {})
+        self.assertTrue(newer.exists())
+        self.assertTrue(older.exists())  # two counted versions: within the cap
+        s.enforce_version_cap(self.P, "4" * 40, {older_bump, newer_bump, current, "4" * 40}, {})
+        self.assertFalse(older.exists())  # a superseded bump pin is ranked like any version
         self.assertTrue(newer.exists())
 
     def test_old_layout_builds_are_evicted_before_any_current_version(self):

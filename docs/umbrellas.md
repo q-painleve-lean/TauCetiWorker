@@ -48,9 +48,12 @@ round, so a fix merged into the roadmap repository takes effect without a
 restart.
 
 `NAME` is an umbrella only when no roadmap area has that name (an area always
-wins) and the file exists. Any other name, including one whose file cannot be
-read this round, behaves exactly as `--roadmap-only` did before umbrellas: it
-names one area.
+wins) and the file exists. A name that is neither an area nor an umbrella file
+stops `tauceti work` before it starts, and any round before its survey, with a
+message suggesting the closest names: a misspelled area would otherwise let
+the agent author in the area meant while `--max-open-prs` counted the
+misspelling. When the lists cannot be read, the name is taken to name one
+area, as before umbrellas existed.
 
 ## Selection
 
@@ -96,6 +99,7 @@ roadmap pull requests across those member areas together.
 | `--roadmap-targets FILE` | The [target list](target-lists.md) chooses the item, restricted to the members a draw could pick (roadmap areas now, outside `--roadmap-skip`), as it is restricted to the area of `--roadmap-only AREA`. Items under a member that has not merged wait for it; when the list offers nothing else the round ends before any claim or model, naming the areas its eligible items are in. No area is drawn; the prompt names the umbrella but adds no section sentence, since the item is assigned. Maintenance still covers every member. |
 | `--pr N[,N...]` | The named pull requests override the umbrella, as they override an area. |
 | Fleet roadmap focus | Not applied: an umbrella is an explicit `--roadmap-only`. |
+| `--all-roadmaps` | Makes no difference: members are drawn whether or not they are core. |
 | `--extra-roadmap-prompt TEXT` | Still added, steering the choice of target within the drawn area. |
 | `--source PATH_OR_URL` | Refused before any model starts: it needs one roadmap area. |
 

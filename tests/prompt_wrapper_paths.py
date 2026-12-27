@@ -26,6 +26,9 @@ This harness pins the four properties that keep that true:
 Exit 0 = all assertions hold; 1 = a mismatch.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import os
 import re
 import subprocess
@@ -53,11 +56,20 @@ CALL_SITES = {
     "pr-outcome.md": dict(
         PR=123,
         HEAD="a" * 40,
+        ROADMAP_CHECKOUT="The roadmaps are checked out read-only.",
         CLOSE_AUTHORITY="Closure authority is pinned by the worker.",
+        DESCRIPTION_COMMAND=" (description command)",
     ),
     "overlap-scan.md": dict(BATCH="/tmp/batch.json", RESULT="/tmp/result.json"),
     "overlap-fix.md": dict(
-        ISSUE=123, BODY="Evidence", FORK="alice/TauCeti", FORK_OWNER="alice", BIN="/bin", **VERIFY, **QUALITY
+        ISSUE=123,
+        BODY="Evidence",
+        RECLAIM="",
+        FORK="alice/TauCeti",
+        FORK_OWNER="alice",
+        BIN="/bin",
+        **VERIFY,
+        **QUALITY,
     ),
     "fix.md": FIXLIKE,
     "fix-ci.md": FIXLIKE,
@@ -68,11 +80,14 @@ CALL_SITES = {
     "roadmap.md": dict(
         ONLY="CFSGStatement",
         SKIP="none",
+        CORE="",
         CLAIMED="none",
         AGENT="Claude Code",
         FORK="alice",
         WORKERID="worker5",
         ROADMAP_DIR="/opt/roadmap/TauCetiRoadmap",
+        ROADMAP_SHA="b" * 40,
+        REPORT_ISSUE="",
         REVIEW_DIR="/opt/review",
         RUBRICS="/opt/rubrics/rubrics.md",
         SOURCE_GUIDANCE="",
@@ -182,6 +197,31 @@ def main():
         check(f"{name}: migrates the AI-owned registry", "TauCeti/mathlib-shims.json" in prompt)
         check(f"{name}: forbids weakening exact targets", "never make the check green" in prompt)
     check("fix-ci.md: source PRs probe only changed obligations", "--only-new" in (PROMPTS / "fix-ci.md").read_text())
+    # A bump round that merges main pushes a non-repair commit, which cancels the hours-long PR
+    # build and keeps the bump from ever finishing CI (TauCeti PR 61090, Dec 2026).
+    check(
+        "bump.md: keeps main out of the bump branch",
+        "Do not merge or rebase `origin/main` into this branch" in (PROMPTS / "bump.md").read_text(),
+    )
+    from tauceti_worker import bump_push
+
+    check("bump_push.PROMPT: does not order a merge of main", "Integrate main with" not in bump_push.PROMPT)
+    work_units_source = (Path(__file__).resolve().parents[1] / "tauceti_worker" / "work_units.py").read_text()
+    check(
+        "automatic bump appendix: overrides the cache-miss merge",
+        "Do not merge or rebase origin/main into this branch" in work_units_source,
+    )
+    # Main changing its lakefile under an open bump fails bump-guard and the config attestation
+    # until the bump merges main and takes main's lakefile (TauCeti PR 63449, Dec 2026).
+    for name in ("bump.md", "v0/bump.md"):
+        check(
+            f"{name}: merges main when main changed the Lake configuration",
+            "take main's lakefiles exactly" in (PROMPTS / name).read_text(),
+        )
+    check(
+        "automatic bump appendix: merges main when main changed the Lake configuration",
+        "take main's lakefiles exactly" in work_units_source,
+    )
 
     # 5) Substituted VALUES are not templates and are not validated. `__CLAIMED__` carries text
     # copied from other contributors' intention issues, which is untrusted and documented as
@@ -232,6 +272,23 @@ def main():
             for directory in (PROMPTS, PROMPTS / "v0")
         ]
         check(f"{name}: both variants say the same about the quality pass", lines[0] and lines[0] == lines[1])
+
+    # Authoring agents never keep a round open waiting for another PR to land, in either variant.
+    no_wait = (
+        "never wait for a landing",
+        "do not poll the merge queue",
+        "do not `sleep` waiting for a PR to land",
+        "name that PR in your final report",
+        "unless you retreat without a PR as below",
+        "builds on current `main` and still makes genuine progress",
+    )
+    for helper in ("0", "1"):
+        environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_VERIFY_HELPER"}
+        environment["TAUCETI_VERIFY_HELPER"] = helper
+        with patch.dict(os.environ, environment, clear=True):
+            text = fill_prompt(PROMPTS / "roadmap.md", **CALL_SITES["roadmap.md"])
+        missing = [phrase for phrase in no_wait if phrase not in text]
+        check(f"roadmap.md: never waits in-round for a landing (TAUCETI_VERIFY_HELPER={helper})", not missing)
 
     # 8) Agents run the duplicate and proof-length checks and decline the others unless the operator
     # chose --full-quality (TAUCETI_FULL_QUALITY=1), in every quality-pass prompt of either variant.
@@ -320,6 +377,25 @@ def main():
             f"pr-outcome.md: comment exit {comment_exit}, {visible} visible marker(s) -> close={closes}",
             ran.returncode == 0 and ("CLOSED" in ran.stdout) == closes,
         )
+
+    # 11) An agent whose `gh` cannot edit the description posts its quality-pass report in its thread
+    # reply, which the rubric accepts; only GitHub rounds are told so.
+    from types import SimpleNamespace
+    from unittest import mock
+
+    forge = lambda kind: SimpleNamespace(repository=SimpleNamespace(forge=SimpleNamespace(kind=kind)))  # noqa: E731
+    with mock.patch("tauceti_worker.worker_sources.current", return_value=forge("github")):
+        command = tc.agents.description_command(123)
+    check(
+        "description command: the whole quality-pass block in the thread reply, no maintainer",
+        "put the whole updated `Quality pass:` block, every line, in your reply on the finding's thread" in command
+        and "<!--tauceti-description" not in command
+        and "do not ask a maintainer" in command,
+    )
+    with mock.patch("tauceti_worker.worker_sources.current", return_value=forge("forgejo")):
+        check("description command: none on Forgejo", tc.agents.description_command(123) == "")
+    filled = fill_prompt(PROMPTS / "pr-outcome.md", **{**CALL_SITES["pr-outcome.md"], "DESCRIPTION_COMMAND": command})
+    check("pr-outcome.md: carries the description command", command in filled)
 
     print("FAIL" if fails else "PASS")
     return 1 if fails else 0

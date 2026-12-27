@@ -4,7 +4,9 @@ The queue is a drop-in replacement for Bors's approval intake: the same comment 
 same people do the same thing. The grammar follows bors-ng's COMMAND_PARSING.md for the commands
 the queue runs (`r+`, `merge`, `r=`, `merge=`, `p=`, `single`, `r-`, `merge-`, `cancel`, `ping`),
 plus the queue's own `emergency` and `emergency-` (a repository admin's request that an approved PR
-land next through the emergency lane, and its withdrawal), and keeps its principles: a line that is an attempt at a command either runs exactly as written or
+land next through the emergency lane, and its withdrawal) and `eject` (a repository admin pulling the
+PR that blocks an ordinary head out of it: the batch ends, its other members wait again and the PR's
+approval is withdrawn), and keeps its principles: a line that is an attempt at a command either runs exactly as written or
 gets a reply saying what did not run and why; a line that is prose gets nothing; a line that could
 mean two things is refused, never guessed. Bors commands the queue has no equivalent for (`try`,
 `retry`, delegation, `link`, `stack`) are recognised so they are refused with a reply rather than
@@ -27,18 +29,27 @@ import logging
 import re
 from collections.abc import Sequence
 
+from . import notices
+
 log = logging.getLogger("tauceti_queue.commands")
 
 TRIGGER = "bors"
+# The queue's own name (decision 263): `gerat <command>` runs exactly what `bors <command>` runs, and
+# its replies say `gerat`. A reply to a `bors` command adds MIGRATION_HINT.
+GERAT = "gerat"
+MIGRATION_HINT = (
+    "We have migrated off the old Bors merge queue to a custom one, gerat. In future, please use `gerat` "
+    "instead of `bors` for merge queue commands, for example `gerat r+`."
+)
 MIN_PRIORITY = -2_147_483_648
 MAX_PRIORITY = 2_147_483_647
 SHA = re.compile(r"[0-9a-f]{40}")
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?|[A-Za-z0-9]")
-TRIGGER_LINE = re.compile(rf"^(?P<trigger>{TRIGGER}|bros):?\s(?P<command>.+)", re.IGNORECASE)
-UNSPACED_LINE = re.compile(rf"^{TRIGGER}:(?P<command>\S.*)", re.IGNORECASE)
+TRIGGER_LINE = re.compile(rf"^(?P<trigger>{TRIGGER}|{GERAT}|bros):?\s(?P<command>.+)", re.IGNORECASE)
+UNSPACED_LINE = re.compile(rf"^(?P<trigger>{TRIGGER}|{GERAT}):(?P<command>\S.*)", re.IGNORECASE)
 # A command word running on into a longer word is prose (`bors merged this`); see COMMAND_PARSING.md.
 RUN_ON = re.compile(
-    r"^(?:(?:merge|link|emergency)-?[^\W_]|try(?:[^\W_]|-\S)|(?:single|ping|retry|cancel|unlink|stack)[\w-]|(?:delegate|d(?!elegate))[^\s+=-])",
+    r"^(?:(?:merge|link|emergency)-?[^\W_]|eject[\w-]|try(?:[^\W_]|-\S)|(?:single|ping|retry|cancel|unlink|stack)[\w-]|(?:delegate|d(?!elegate))[^\s+=-])",
     re.UNICODE,
 )
 UNSUPPORTED = ("try-", "try", "retry", "delegate", "d", "link-", "link", "unlink", "stack")
@@ -49,8 +60,8 @@ ACCEPTED = "`bors r+`, `bors merge`, `bors r=<login>`, `bors p=<n>`, `bors r-` a
 class Command:
     """One parsed command line, or the reply it earns instead."""
 
-    # approve | unapprove | cancel | priority | single | ping | emergency | emergency_cancel | refusal |
-    # autocorrect | unsupported | bros
+    # approve | unapprove | cancel | priority | single | ping | emergency | emergency_cancel | eject |
+    # refusal | autocorrect | unsupported | bros
     kind: str
     typed: str = ""
     reviewer: str | None = None  # the login named by `r=`; None means the commenter
@@ -59,6 +70,7 @@ class Command:
     sha: str | None = None  # exact-head binding from the review App's `sha=` form
     reply: str = ""
     level: str = "reviewer"  # none | member | reviewer
+    trigger: str = TRIGGER  # the word the line began with: `bors` or `gerat`
 
     @property
     def runs(self) -> bool:
@@ -71,6 +83,7 @@ class Command:
             "ping",
             "emergency",
             "emergency_cancel",
+            "eject",
         )
 
     @property
@@ -93,16 +106,29 @@ def parse(body: str | None, *, review_app: bool = False) -> list[Command]:
     for line in body.splitlines():
         match = TRIGGER_LINE.match(line)
         if match:
-            if match.group("trigger").lower() == "bros":
+            trigger = match.group("trigger").lower()
+            if trigger == "bros":
                 if parse_cmd(match.group("command").strip(), review_app=review_app):
                     commands.append(Command("bros", typed=line.strip(), level="none"))
                 continue
-            commands.extend(_parse_trigger_line(match.group("command").strip(), review_app))
+            commands.extend(_triggered(_parse_trigger_line(match.group("command").strip(), review_app), trigger))
             continue
         unspaced = UNSPACED_LINE.match(line)
         if unspaced:
-            commands.extend(_parse_unspaced(unspaced.group("command").strip(), review_app))
+            trigger = unspaced.group("trigger").lower()
+            commands.extend(_triggered(_parse_unspaced(unspaced.group("command").strip(), review_app), trigger))
     return commands
+
+
+def in_trigger(text: str, trigger: str) -> str:
+    """A reply written for `bors`, as it reads for a `gerat` command."""
+    return re.sub(rf"\b{TRIGGER}\b", GERAT, text) if trigger == GERAT else text
+
+
+def _triggered(commands: list[Command], trigger: str) -> list[Command]:
+    if trigger != GERAT:
+        return commands
+    return [dataclasses.replace(c, trigger=GERAT, reply=in_trigger(c.reply, GERAT)) for c in commands]
 
 
 def _real(commands: list[Command]) -> bool:
@@ -173,6 +199,7 @@ def parse_cmd(cmd: str, *, review_app: bool = False) -> list[Command]:
         ("cancel", "cancel", "member"),
         ("emergency-", "emergency_cancel", "reviewer"),
         ("emergency", "emergency", "reviewer"),
+        ("eject", "eject", "reviewer"),
     ):
         if cmd.startswith(word):
             rest = cmd[len(word) :]
@@ -392,6 +419,44 @@ PERMISSION_DENIED = (
 
 EMERGENCY_DENIED = ":lock: Permission denied\n\nOnly repository admins can run `bors emergency` and `bors emergency-`."
 
+EJECT_DENIED = ":lock: Permission denied\n\nOnly repository admins can run `bors eject`."
+
+EJECT_REFUSALS = {
+    "not-head": (
+        "this pull request is not a member of the head batch; `bors r-` takes it out of a batch that is not sealed"
+    ),
+    "emergency": "the head is an emergency batch; withdraw it with `bors emergency-` and then `bors r-`",
+    "landing": "the head is already landing",
+    "busy": "the queue is still ending an earlier head; try again in a minute",
+}
+
+
+def eject_reply(result: dict) -> str:
+    """The reply to `bors eject`: what happened to the head and where the repair work is kept, or why
+    nothing was done."""
+    if not result.get("ejected"):
+        reason = str(result.get("reason") or "")
+        return f":-1: {TRIGGER} did not run `{TRIGGER} eject`: {EJECT_REFUSALS.get(reason, reason)}."
+    returned = int(result.get("returned") or 0)
+    if returned:
+        members = f"its other {returned} members are" if returned != 1 else "its other member is"
+        others = f", {members} waiting again in their original order with their approvals kept"
+    else:
+        others = ""
+    withdrawn = (
+        "this pull request's approval was withdrawn as `bors r-` would. A new `bors r+` brings it back."
+        if result.get("withdrawn")
+        else "this pull request was no longer approved."
+    )
+    lines = [
+        f":eject_button: Pulled this pull request out of head batch {result.get('batch_id')}: the batch ended{others}, and {withdrawn}"
+    ]
+    kept = result.get("kept") or []
+    if kept:
+        lines += ["", "The repair work so far is kept in these refs:", "", *(f"- `{ref}`" for ref in kept)]
+    return "\n".join(lines)
+
+
 EMERGENCY_REFUSALS = {
     "disabled": "the emergency lane is disabled (`emergency_enabled`)",
     "not-approved": "this pull request has no approved revision in the queue; approve it first",
@@ -439,7 +504,7 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
     `controller` provides `approve(repo, pr, head_sha, reviewer, priority, evidence)` (evidence as
     a dict), `unapprove(repo, pr, actor)`, `cancel(repo, pr, actor)`, `set_priority(repo, pr,
     priority)`, `request_emergency(repo, pr, actor, surface=, reason=, live_head=)` and
-    `cancel_emergency(repo, pr, actor, surface=)`; `adapter` is the GitHub port, used for the live PR, the reviewer check and replies.
+    `cancel_emergency(repo, pr, actor, surface=)` and `eject_from_head(repo, pr, actor)`; `adapter` is the GitHub port, used for the live PR, the reviewer check and replies.
     """
     commands = parse(context.body, review_app=context.review_app)
     if not commands:
@@ -448,7 +513,29 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
     repo, number = context.repo, context.pr_number
     level = required_level(commands)
 
+    def replies_enabled() -> bool:
+        """Decision 263 (a): reply to refused approvals and to `r-`/`cancel` (off by default)."""
+        setting = getattr(controller, "setting", None)
+        try:
+            return bool(callable(setting) and setting("command_replies_enabled"))
+        except Exception:  # noqa: BLE001 - a settings read never stops a command
+            return False
+
+    def progress_link() -> str:
+        setting = getattr(controller, "setting", None)
+        template = setting("status_notice_url") if callable(setting) else None
+        # A comment read from Forgejo names the Forgejo repository (`mixed_sources.ForgejoCommandPort`).
+        forge = "forgejo" if getattr(controller, "repository", repo) != repo else "github"
+        return notices.progress_url(template, number, forge=forge)
+
+    # Decision 263: a comment written with `gerat` is answered in `gerat`; every reply to a comment
+    # written with `bors` says to use `gerat` in future.
+    spoken = GERAT if commands and all(c.trigger == GERAT for c in commands) else TRIGGER
+
     def reply(text: str, key: str) -> None:
+        text = in_trigger(text, spoken)
+        if spoken == TRIGGER and not context.review_app and replies_enabled():
+            text = f"{text}\n\n{MIGRATION_HINT}"
         replies.append(text)
         adapter.post_comment(repo, number, text, f"reply {key}")
 
@@ -506,24 +593,27 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
                 merge_base_sha=merge_base,
                 admin=admin,
                 single=command.single,
-                command=f"{TRIGGER} {command.typed}",
+                command=f"{command.trigger} {command.typed}",
             )
             reviewer = command.reviewer or context.actor_login
-            controller.approve(repo, number, head, reviewer, command.priority or 0, evidence.as_dict())
-        elif command.kind == "unapprove":
-            controller.unapprove(
-                repo,
-                number,
-                context.actor_login,
-                **({"head_sha": pr.head_sha} if getattr(controller, "admission", None) is not None else {}),
-            )
-        elif command.kind == "cancel":
-            controller.cancel(
-                repo,
-                number,
-                context.actor_login,
-                **({"head_sha": pr.head_sha} if getattr(controller, "admission", None) is not None else {}),
-            )
+            result = controller.approve(repo, number, head, reviewer, command.priority or 0, evidence.as_dict())
+            if replies_enabled() and isinstance(result, dict):
+                text = notices.approve_refusal(result, progress_link())
+                if text:
+                    reply(text, key)
+        elif command.kind in ("unapprove", "cancel"):
+            head_kwargs = {"head_sha": pr.head_sha} if getattr(controller, "admission", None) is not None else {}
+            by_command = getattr(controller, "withdraw_by_command", None)
+            if callable(by_command) and not context.review_app:
+                # A person's `r-`/`cancel` may also take the PR out of an unsealed batch (decision 263).
+                result = by_command(repo, number, context.actor_login, kind=command.kind, **head_kwargs)
+            else:
+                withdraw = controller.unapprove if command.kind == "unapprove" else controller.cancel
+                result = withdraw(repo, number, context.actor_login, **head_kwargs)
+            if replies_enabled():
+                text = notices.withdraw_reply(command.typed, result, progress_link())
+                if text:
+                    reply(text, key)
         elif command.kind in ("emergency", "emergency_cancel"):
             if not is_repository_admin():
                 reply(EMERGENCY_DENIED, key)
@@ -540,6 +630,11 @@ def run_comment(controller, adapter, context: CommentContext, *, is_admin=None) 
             else:
                 result = controller.cancel_emergency(repo, number, context.actor_login, surface="comment")
                 reply(emergency_cancel_reply(result), key)
+        elif command.kind == "eject":
+            if not is_repository_admin():
+                reply(EJECT_DENIED, key)
+            else:
+                reply(eject_reply(controller.eject_from_head(repo, number, context.actor_login)), key)
         elif command.kind == "priority":
             controller.set_priority(repo, number, command.priority)
         elif command.kind == "single":

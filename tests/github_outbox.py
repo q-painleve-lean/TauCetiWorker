@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Publication survives REST exhaustion, process restart, and ambiguous acknowledgements."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import subprocess
@@ -205,6 +208,73 @@ with (
         )
         expected = "rejected" if payload.get("data") is None else "ambiguous"
         assert path.exists() and json.loads(path.read_text())["status"] == expected
+    # `--include` prints headers before the body, and every GitHub response lists Retry-After in
+    # Access-Control-Expose-Headers. A validation failure sent that way is still final, and its
+    # stated reason is kept with the archived intent.
+    thread = [
+        "gh",
+        "api",
+        "-X",
+        "POST",
+        "/repos/org/repo/pulls/40976/comments",
+        "-f",
+        "body=finding",
+        "-f",
+        "commit_id=" + "a" * 40,
+        "-f",
+        "path=Quotient.lean",
+        "-f",
+        "subject_type=file",
+        "--include",
+    ]
+    reason = {
+        "message": "Validation Failed",
+        "errors": [{"resource": "PullRequestReviewComment", "code": "custom", "message": "fixture reason"}],
+    }
+    headers = (
+        "HTTP/2.0 422 Unprocessable Entity\r\n"
+        "Access-Control-Expose-Headers: ETag, Link, Location, Retry-After, X-RateLimit-Limit\r\n"
+        "X-Ratelimit-Remaining: 4946\r\n\r\n"
+    )
+    path = outbox.prepare(thread, env, tmp)
+    outbox.finish(
+        path,
+        subprocess.CompletedProcess(thread, 1, headers + json.dumps(reason), "gh: Validation Failed (HTTP 422)"),
+        [{"status": 422, "method": "POST", "remaining": 4946}],
+    )
+    assert not path.exists(), json.loads(path.read_text())
+    archived = json.loads(path.with_suffix(".failed").read_text())
+    assert archived["http_statuses"] == [422] and archived["github_message"] == "Validation Failed"
+    assert archived["github_errors"][0]["message"] == "fixture reason"
+    path.with_suffix(".failed").unlink()
+    # A real throttle answered with --include still waits, as the transport classified it.
+    throttle = {
+        "message": "Validation Failed",
+        "errors": [{"resource": "PullRequestReviewComment", "code": "custom", "message": "was submitted too quickly"}],
+    }
+    assert tr.content_throttle(headers + json.dumps(throttle))
+    path = outbox.prepare(thread, env, tmp)
+    answer = subprocess.CompletedProcess(
+        thread, 1, headers + json.dumps(throttle), "gh: secondary rate limit; Retry-After: 60"
+    )
+    answer.github_content_throttle = answer.github_retry_safe = True
+    outbox.finish(path, answer, [{"status": 422, "method": "POST", "remaining": 4946}])
+    assert json.loads(path.read_text())["status"] == "rejected" and not path.with_suffix(".failed").exists()
+    path.unlink()
+    # A request timeout may succeed on retry, so it is kept, not archived.
+    path = outbox.prepare(thread, env, tmp)
+    outbox.finish(
+        path,
+        subprocess.CompletedProcess(thread, 1, headers.replace("422 Unprocessable Entity", "408") + "{}", ""),
+        [{"status": 408, "method": "POST", "remaining": 4946}],
+    )
+    assert path.exists() and not path.with_suffix(".failed").exists()
+    path.unlink()
+    assert (
+        outbox.response_body("HTTP/2.0 200 OK\nLink: next\n\n[1]HTTP/2.0 200 OK\nA: b\n\n[2]")
+        == "[1]HTTP/2.0 200 OK\nA: b\n\n[2]"
+    )
+    assert outbox.response_body("HTTP/2.0 422\r\nA: b\r\n\r\n{}") == "{}"
     # Previously retained permission denials must reconcile and release the worker too.
     path = outbox.prepare(resolve, env, tmp)
     outbox.finish(path, subprocess.CompletedProcess(resolve, 1, "", "lost response"), [])
@@ -236,6 +306,24 @@ with (
     path = outbox.prepare(argv, env, tmp)
     body.unlink()
     assert "finished model output" in json.loads(path.read_text())["assets"].values()
+    path.unlink()
+    # An overlap-fix PR creation was made under its round's own lease, which has ended by the time
+    # the outbox drains: it is reconciled (a PR on its head finishes it) but never sent again.
+    leased = {**env, "TAUCETI_CLAIM_OWNER": "author/science/run"}
+    create = ["gh", "pr", "create", "--repo", "org/repo", "--head", "author:overlap", "--body", "repair"]
+    for found, kept in (
+        ([{"url": "u", "createdAt": now, "headRepositoryOwner": {"login": "author"}}], False),
+        ([], True),
+    ):
+        path = outbox.prepare(create, leased, tmp)
+        assert json.loads(path.read_text())["context"]["claim_owner"] == "author/science/run"
+        outbox.finish(path, subprocess.CompletedProcess(create, 1, "", "API rate limit exceeded"), before_request=True)
+        assert json.loads(path.read_text())["status"] == "rejected"
+        page = {"data": {"repository": {"pullRequests": {"nodes": found, "pageInfo": {"hasNextPage": False}}}}}
+        with patch.object(tr, "execute", return_value=subprocess.CompletedProcess([], 0, json.dumps(page), "")) as gh:
+            assert outbox.drain(env) == [opaque.stem]
+            assert all(call.args[0][1:3] == ["api", "graphql"] for call in gh.call_args_list), gh.call_args_list
+        assert not path.exists() and path.with_suffix(".failed").exists() == kept
     # An opaque CLI lookup POST is a read, not evidence of a partially applied mutation.
     separate = {**env, "GH_TOKEN": "opaque-quota-fixture"}
     comment = ["gh", "pr", "comment", "7", "--repo", "org/repo", "--body", "opaque-result"]
@@ -404,6 +492,44 @@ with (
     assert value["status"] == "rejected" and value["retry_at"] >= time.time() + 295
     assert not getattr(rejected, "github_permanent_failure", False)
 
+# With the switch off, recovery drops a retained contest-claim reaction and still sends the rest.
+with (
+    tempfile.TemporaryDirectory() as tmp,
+    patch.dict(os.environ, {"TAUCETI_GITHUB_SHARED_DIR": tmp, "GH_TOKEN": "switch-fixture", "TAUCETI_WORKER_ID": "w"}),
+):
+    switched = {
+        "TAUCETI_REACTIONS": [
+            "gh",
+            "api",
+            "-X",
+            "POST",
+            "/repos/org/repo/pulls/comments/5/reactions",
+            "-f",
+            "content=eyes",
+        ],
+    }
+    unrelated = ["gh", "pr", "comment", "8", "--repo", "org/repo", "--body", "paid review"]
+
+    def seed():
+        paths = {}
+        for name, argv in [*switched.items(), ("unrelated", unrelated)]:
+            paths[name] = outbox.prepare(argv, dict(os.environ), tmp)
+            outbox.finish(paths[name], subprocess.CompletedProcess(argv, 1, "", "rate limit"), before_request=True)
+            value = json.loads(paths[name].read_text())
+            assert value["status"] == "rejected"
+            tr.atomic(paths[name], {**value, "retry_at": 0})
+        return paths
+
+    for off in ({}, {"TAUCETI_REACTIONS": "0"}):
+        paths = seed()
+        with patch.object(
+            tr, "execute", side_effect=lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "{}", "")
+        ) as sent:
+            assert outbox.drain({**os.environ, **off}) == []
+        out = [call.args[0][1:] for call in sent.call_args_list]
+        kept = [argv[1:] for name, argv in switched.items() if name.split()[0] not in off]
+        assert sorted(map(json.dumps, out)) == sorted(map(json.dumps, [*kept, unrelated[1:]])), (off, out)
+        assert not any(p.exists() for p in paths.values())
 # A description edit whose acknowledgement was lost is settled from the live description, so its PR
 # does not wait for manual recovery. A fix round that answers a quality-pass finding makes this edit.
 with (

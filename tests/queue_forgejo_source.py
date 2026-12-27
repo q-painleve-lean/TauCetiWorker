@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Native source admission at parity with GitHub, recovery holds and qualified task metadata."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import copy
 import json
 import subprocess
@@ -26,6 +29,8 @@ from tauceti_queue.forgejo_source import (
     NativePublishers,
     NativePullRequest,
 )
+from tauceti_queue.mixed_identity import SourceNumber
+from tauceti_queue.signers import Signers
 from tauceti_queue.store import Store
 from tauceti_queue.task_identity import NATIVE_GIT_REFS
 from tauceti_worker.source_identity import SourceActor
@@ -50,7 +55,9 @@ class NativeSource(unittest.TestCase):
         self.actor = SourceActor.from_native(self.repository.forge, {"id": 7, "login": "reviewer"})
         self.queue = SourceActor.from_native(self.repository.forge, {"id": 8, "login": "queue"})
         self.publishers = NativePublishers(self.identity, frozenset({self.queue.principal}))
-        self.policy = NativeAdmissionPolicy(self.publishers, rubrics=("proof",), prefix="Math/", allow_files=())
+        self.policy = NativeAdmissionPolicy(
+            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()
+        )
         self.rows = []
         self.status_rows = []
         self.permission = "write"
@@ -132,13 +139,100 @@ class NativeSource(unittest.TestCase):
             for i, context in enumerate(("build", "scope", "bump-guard"), 1)
         ]
 
+    def test_pull_head_is_fetched_from_the_branch_the_api_reports_only_at_that_head(self):
+        head, ref = "c" * 40, "refs/tauceti-queue/pulls/7"
+
+        fork = {"full_name": "writer/Math"}
+
+        def pull(head_sha="c" * 40, repo=fork):
+            return {"number": 7, "head": {"sha": head_sha, "ref": "feature", "repo": repo}}
+
+        for row, fetched in (
+            (pull(), True),
+            (pull(head_sha="d" * 40), False),  # the PR has moved on: its branch no longer holds `head`
+            (pull(repo=None), False),  # the head repository was deleted
+            ({"number": 7}, False),
+        ):
+            self.api.pull = Mock(return_value=row)
+            with self.subTest(row=row), patch.object(self.source, "fetch_branch") as branch:
+                self.assertEqual(self.source.fetch_pull_head("team/Math", 7, head, ref), fetched)
+            if fetched:
+                branch.assert_called_once_with(
+                    "team/Math", RepositoryRef(self.repository.forge, "writer/Math"), "feature", ref
+                )
+            else:
+                branch.assert_not_called()
+        self.api.pull = Mock(return_value=pull(repo={"full_name": "../escape"}))
+        with patch.object(self.source, "_git") as git, self.assertRaises(ValueError):
+            self.source.fetch_pull_head("team/Math", 7, head, ref)
+        git.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.source.fetch_pull_head("team/Math", 7, "not-a-sha", ref)
+
+    def test_merge_base_fetches_a_head_the_repository_lacks_from_its_head_branch(self):
+        """A fork PR whose `refs/pull/N/head` Forgejo left on an older commit (TauCeti decision
+        245): fetching the head by commit ID from the repository fails, so it comes from the fork."""
+
+        def git(*args, cwd=self.clone):
+            return subprocess.run(
+                ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example", *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        forks = tempfile.TemporaryDirectory()
+        self.addCleanup(forks.cleanup)
+        fork = Path(forks.name)
+        subprocess.run(["git", "init", "-q", str(fork)], check=True, capture_output=True)
+        git("commit", "-q", "--allow-empty", "-m", "base", cwd=fork)
+        base = git("rev-parse", "HEAD", cwd=fork)
+        git("commit", "-q", "--allow-empty", "-m", "head", cwd=fork)
+        head = git("rev-parse", "HEAD", cwd=fork)
+        git("fetch", "-q", str(fork), f"{base}:refs/remotes/origin/main")
+        pull = replace(self.pull, number=7, head_sha=head, base_sha=base)
+        ref = "refs/tauceti-queue/pulls/" + SourceNumber(7, self.identity).ref_key
+
+        def from_fork(repo, number, sha, destination):
+            git("fetch", "-q", str(fork), f"+{sha}:{destination}")
+            return True
+
+        refused = ForgeError("source Git operation failed")
+        with (
+            patch.object(self.source, "fetch_refs", side_effect=refused) as fetch,
+            patch.object(self.source, "fetch_pull_head", side_effect=from_fork) as branch,
+        ):
+            self.assertEqual(self.source._merge_base("team/Math", pull), base)
+        fetch.assert_called_once_with("team/Math", [head])
+        branch.assert_called_once_with("team/Math", 7, head, ref)
+        self.assertEqual(git("rev-parse", ref), head)
+
+        # The PR has moved on, or its head repository is gone: the read still fails.
+        other = replace(pull, head_sha="c" * 40)
+        with (
+            patch.object(self.source, "fetch_refs", side_effect=refused),
+            patch.object(self.source, "fetch_pull_head", return_value=False),
+            self.assertRaises(ForgeError),
+        ):
+            self.source._merge_base("team/Math", other)
+        # A missing base is not a stale pull ref: nothing is fetched from the head branch.
+        with (
+            patch.object(self.source, "fetch_refs", side_effect=refused),
+            patch.object(self.source, "fetch_pull_head") as branch,
+            self.assertRaises(ForgeError),
+        ):
+            self.source._merge_base("team/Math", replace(pull, base_sha="d" * 40))
+        branch.assert_not_called()
+
     def test_native_policy_requires_qualified_source_local_publishers(self):
         with self.assertRaises(ValueError):
             NativePublishers(self.identity, frozenset({PrincipalRef(Forge("forgejo", "https://other.example"), "7")}))
         with self.assertRaises(ValueError):
             NativePublishers(self.identity, frozenset({PrincipalRef(self.repository.forge, "0")}))
         other = replace(self.publishers, source=replace(self.identity, native_id=42))
-        changed = NativeAdmissionPolicy(other, rubrics=("proof",), prefix="Math/", allow_files=())
+        changed = NativeAdmissionPolicy(
+            other, rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()
+        )
         with self.assertRaises(ValueError):
             ForgejoSourceAdapter(self.identity, self.api, self.clone, token="token", admission_policy=changed)
         self.assertNotEqual(self.policy.revision, changed.revision)
@@ -212,7 +306,7 @@ class NativeSource(unittest.TestCase):
         hold = "Merge-queue recovery for head `" + "c" * 40 + "`\n<!--tauceti-rebase:v1 " + "c" * 40 + "-->"
         self.rows = [self.comment(), self.comment(user=(8, "queue"), body=hold, comment_id=2)]
         self.source.admission_policy = MixedNativePolicy(
-            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=()
+            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()
         )
         result = self.decide()
         self.assertEqual(result["recovery_heads"], ["c" * 40])
@@ -266,6 +360,17 @@ class NativeSource(unittest.TestCase):
         self.assertEqual(self.rows[0]["body"], "<!-- tauceti-queue quoted -->", "another author's comment")
         self.assertIn("Fresh", self.rows[1]["body"])
 
+    def test_a_recovery_request_carries_only_its_own_head_marker(self):
+        head = "c" * 40
+        quoted = "Merge-queue recovery for head `ccccccc`: quoted <!--tauceti-rebase:v1 " + "d" * 40 + "-->"
+        self.source.post_comment("team/Math", 1, quoted, "recovery", recovery_head=head)
+        body = self.rows[-1]["body"]
+        self.assertTrue(body.startswith("Merge-queue recovery for head `ccccccc`"))
+        markers = [line for line in body.splitlines() if line.startswith("<!--tauceti-")]
+        self.assertEqual(markers, [f"<!--tauceti-rebase:v1 {head}-->"])
+        with self.assertRaises(ValueError):
+            self.source.post_comment("team/Math", 1, "x", "recovery", recovery_head="not-a-head")
+
     def test_every_native_head_is_held_to_the_pr_level_diff_guards(self):
         pull = NativePullRequest(1, "a" * 40, "main", "Proof", "", "writer", "open", base_sha="b" * 40)
         self.source.fetch_pr.side_effect = [pull, pull]
@@ -318,9 +423,16 @@ class NativeSource(unittest.TestCase):
             )
             return policy.evaluate(snapshot)[0]["merge"]
 
-        mixed = MixedNativePolicy(self.publishers, rubrics=("proof",), prefix="Math/", allow_files=())
+        mixed = MixedNativePolicy(
+            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=(), signers=Signers.unchecked()
+        )
         unnamed = NativeAdmissionPolicy(
-            self.publishers, rubrics=("proof",), prefix="Math/", allow_files=(), repository=""
+            self.publishers,
+            rubrics=("proof",),
+            prefix="Math/",
+            allow_files=(),
+            repository="",
+            signers=Signers.unchecked(),
         )
         with patch.object(review_policy, "with_phased_rubrics", with_phased_rubrics, create=True):
             for policy in (self.policy, mixed):
@@ -382,6 +494,7 @@ class NativeSource(unittest.TestCase):
         def request(method, path, data=None, **kwargs):
             paths.append(path)
             self.assertIn("sort=recentupdate", path)
+            self.assertIn("stat=false", path)
             return copy.deepcopy(pages.get(int(path.rsplit("page=", 1)[1]), []))
 
         self.api.request = Mock(side_effect=request)
@@ -402,6 +515,12 @@ class NativeSource(unittest.TestCase):
         # A bounded read that never reaches `since` says so, so the caller lists in full.
         items, _, complete = self.source.list_recent_pull_requests("team/Math", since=0, page_size=2, max_pages=1)
         self.assertFalse(complete)
+        # By default each page asks for 20 PRs, up to 200 in all: Forgejo renders each with git work.
+        pages = {n: [row(100 - n, "2026-11-19T04:10:00Z")] for n in range(1, 20)}
+        paths.clear()
+        items, _, complete = self.source.list_recent_pull_requests("team/Math", since=0)
+        self.assertEqual((len(items), complete), (10, False))
+        self.assertTrue(all("&limit=20&" in path for path in paths), paths)
 
     def test_comment_feed_reads_edits_by_update_time_and_names_their_prs(self):
         pages = {
@@ -466,6 +585,7 @@ class NativeSource(unittest.TestCase):
         with patch.object(self.source, "admission_snapshot", side_effect=AssertionError("deep discovery")):
             found = self.source.list_open_pull_requests("team/Math", admission=True)
         self.assertEqual([p.number for p in found], [1, 2, 3])
+        self.assertEqual(self.api.pulls.call_args.kwargs, {"state": "open", "page_size": 20})
         self.assertIn("incomplete", found[1].admission)
         self.assertEqual(
             found[0].admission["discovery_version"], self.source._discovery_version(self.source._pull(row))

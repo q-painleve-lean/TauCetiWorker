@@ -1,9 +1,10 @@
 """Direct Forgejo source operations for the queue.
 
 Primary admission uses the installed shared review policy exactly as on GitHub:
-the newest completed scoreboard for the current head and merge base counts,
-whoever posted it. GitHub execution and App check-run approvals are separate
-capabilities and never inferred here.
+the newest completed scoreboard for the current head and merge base counts, if
+a member of the Forgejo signers team posted it (tauceti_queue.signers). GitHub
+execution and App check-run approvals are separate capabilities and never
+inferred here.
 """
 
 from __future__ import annotations
@@ -14,15 +15,15 @@ from dataclasses import dataclass
 from urllib.parse import quote
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import ForgeError, Incomplete, PrincipalRef, Unsupported
+from tauceti_tools.forge import ForgeError, Incomplete, PrincipalRef, RepositoryRef, Unsupported
 
 from tauceti_worker.source_identity import SourceActor
 
 from . import diff_guard, ports
 from .admission import AdmissionPolicy, digest, policy, relevant_comment
-from .eligibility import KEEP
 from .forgejo_git import ForgejoGitSource
 from .github_adapter import comment_marker
+from .mixed_identity import SourceNumber
 from .task_identity import NATIVE_GIT_REFS
 
 
@@ -71,7 +72,7 @@ class NativeAdmissionPolicy(AdmissionPolicy):
         kwargs.setdefault("repository", publishers.source.repository.key)
         super().__init__(**kwargs)
         self.publishers = publishers
-        self.revision = digest({"review_policy": self.revision, "publishers": publishers.record()})
+        self._revision = digest({"review_policy": self._revision, "publishers": publishers.record()})
 
     def evaluate(self, snapshot):
         result, authorization, evidence, comment, meta = super().evaluate(snapshot)
@@ -203,6 +204,26 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         except NativePullNotFound:
             return None
 
+    def fetch_pull_head(self, repo, number, sha, destination):
+        """Fetch a PR head from its head repository and branch, as the API reports them now.
+
+        Forgejo's `refs/pull/N/head` can be stale (its post-receive processing has failed; TauCeti
+        decision 245) and a fork PR's commits are then only in the fork. The head is fetched only
+        when the API names exactly `sha` as the PR's head; the caller checks the commit arrived.
+        Returns False when the PR no longer has that head or its head repository is gone."""
+        self._sha(sha)
+        self.repository.pull_url(number)
+        self._bound(repo)
+        row = self.client.pull(self.repository, number)
+        head = row.get("head") if isinstance(row, dict) else None
+        if not isinstance(head, dict) or head.get("sha") != sha:
+            return False
+        repository, branch = head.get("repo"), head.get("ref")
+        if not isinstance(repository, dict) or not isinstance(repository.get("full_name"), str):
+            return False  # the head repository was deleted
+        self.fetch_branch(repo, RepositoryRef(self.repository.forge, repository["full_name"]), branch, destination)
+        return True
+
     def _permission(self, actor):
         row = self.client.request(
             "GET", f"repos/{self.repository.name}/collaborators/{quote(actor.login, safe='')}/permission"
@@ -212,6 +233,23 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         permission = row.get("permission")
         if permission not in {"none", "read", "write", "admin", "owner"}:
             raise Incomplete("native actor permission is unavailable")
+        return permission
+
+    def repository_permission(self, login, repo=None, *, actor_id=None):
+        """The native repository permission (`none`, `read`, `write`, `admin` or `owner`) of the account
+        with this ID, read from the forge; a collaborator lookup the forge answers with 404 is `none`.
+        The login names the account in the URL only: the forge's answer must carry the same ID."""
+        if type(actor_id) is not int or actor_id < 1:
+            raise ValueError("native permission lookup requires an authenticated actor ID")
+        self._bound(repo or self.repository.name)
+        actor = SourceActor.from_native(self.repository.forge, {"id": actor_id, "login": login})
+        try:
+            permission = self._permission(actor)
+        except ForgeError as error:
+            if error.status == 404:
+                return "none"
+            raise
+        self._bound(repo or self.repository.name)
         return permission
 
     def repository_admin(self, login, repo=None, *, actor_id=None):
@@ -268,14 +306,25 @@ class ForgejoSourceAdapter(ForgejoGitSource):
             result[context] = state if valid else "error"
         return result
 
+    def _missing(self, *shas):
+        return [sha for sha in shas if self._git("cat-file", "-e", sha + "^{commit}", check=False).returncode]
+
     def _merge_base(self, repo, pull):
-        missing = [
-            sha
-            for sha in (pull.head_sha, pull.base_sha)
-            if self._git("cat-file", "-e", sha + "^{commit}", check=False).returncode
-        ]
+        missing = self._missing(pull.head_sha, pull.base_sha)
         if missing:
-            self.fetch_refs(repo, missing)
+            try:
+                self.fetch_refs(repo, missing)
+            except ForgeError:
+                # A fork PR whose `refs/pull/N/head` Forgejo left on an older commit (TauCeti
+                # decision 245): the repository lacks the head, which is then only on the head
+                # repository's branch. Fetch it from there while the API names it as the PR's head.
+                if pull.head_sha not in missing:
+                    raise
+                ref = "refs/tauceti-queue/pulls/" + SourceNumber(pull.number, self.repository_identity).ref_key
+                if not self.fetch_pull_head(repo, pull.number, pull.head_sha, ref) or self._missing(pull.head_sha):
+                    raise
+                if self._missing(pull.base_sha):
+                    self.fetch_refs(repo, [pull.base_sha])
         bases = self._git("merge-base", "--all", pull.base_sha, pull.head_sha).stdout.decode("ascii").splitlines()
         if len(bases) != 1:
             raise Incomplete("native pull comparison has no unique merge base")
@@ -335,7 +384,12 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         self._bound(repo)
         result = []
         seen = set()
-        for row in self.client.pulls(self.repository, state="open"):
+        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE, without_listing_stat
+
+        # `_pull` reads no diff stat, so the listing need not compute one.
+        client = without_listing_stat(self.client)
+        listing = client.pulls(self.repository, state="open", page_size=LISTING_PAGE_SIZE)
+        for row in listing:
             if not isinstance(row, dict):
                 raise Incomplete("native pull listing is malformed")
             number = self._positive(row.get("number"))
@@ -360,22 +414,31 @@ class ForgejoSourceAdapter(ForgejoGitSource):
             "discovery_version": self._discovery_version(pull),
             "recheck_seconds": self.refresh_seconds,
             "updated_at": pull.updated_at,
+            # The Forgejo PR build skips self-tested heads (`forgejo_pr_build.skip_reason`).
+            "labels": list(pull.labels),
         }
         return ports.OpenPullRequest(pull.number, pull.head_sha, pull.base_ref, pull.draft, (), details)
 
-    def list_recent_pull_requests(self, repo, *, since, page_size=50, max_pages=4):
+    def list_recent_pull_requests(self, repo, *, since, page_size=None, max_pages=None):
         """Open PRs updated at or after `since` (the forge's own clock), newest first.
 
         Returns (items, newest update time seen, complete). Pages are read until a PR older than
         `since` appears; `complete` is False when `max_pages` ran out first, and the caller then
-        needs a full listing. Closed PRs are not listed: the full listing finds them absent.
+        needs a full listing. Closed PRs are not listed: the full listing finds them absent. By
+        default pages are forgejo_reads.LISTING_PAGE_SIZE PRs (Forgejo renders each listed PR with
+        git work) and up to 200 PRs are read.
         """
+        from tauceti_worker.forgejo_reads import LISTING_PAGE_SIZE
+
+        page_size = LISTING_PAGE_SIZE if page_size is None else page_size
+        max_pages = -(-200 // page_size) if max_pages is None else max_pages
         self._bound(repo)
         items, newest = [], 0.0
         for page in range(1, max_pages + 1):
             rows = self.client.request(
                 "GET",
-                f"repos/{self.repository.name}/pulls?state=open&sort=recentupdate&limit={page_size}&page={page}",
+                f"repos/{self.repository.name}/pulls?state=open&sort=recentupdate&stat=false"
+                f"&limit={page_size}&page={page}",
             )
             if not isinstance(rows, list):
                 raise Incomplete("native recent pull listing is malformed")
@@ -451,21 +514,9 @@ class ForgejoSourceAdapter(ForgejoGitSource):
         for member in frozen.request.accepted_members:
             if getattr(member, "source", None) is not None and member.source != self.repository_identity:
                 raise ports.PromotionRefused("native-only promotion cannot authorize another source's member")
-            snapshot = self.admission_snapshot(self.repository.name, member.pr)
-            if (
-                snapshot.pull.state != "open"
-                or snapshot.pull.draft
-                or snapshot.pull.head_sha != member.head
-                or snapshot.pull.base_ref != frozen.policy.base_branch
-                or set(s.lower() for s in snapshot.pull.labels) & KEEP
-            ):
-                raise ports.PromotionRefused("native member no longer matches its accepted source")
-            result, *_ = self.admission_policy.evaluate(snapshot)
-            # The caller has just verified the frozen candidate's trusted build,
-            # scope and bump results. Repaired candidates need not turn the
-            # original PR head's failed build green. Recheck source review here.
-            if not result["review_safe"] or member.head in result["recovery_heads"]:
-                raise ports.PromotionRefused("current native review policy refuses promotion")
+        # Admission freezes the contribution, not the mutable original PR: later pushes, closure,
+        # relabelling and re-review belong to follow-up work, as in the mixed path
+        # (ai-merge-queue.md, "Staging membership").
 
     def _upsert_comment(self, number, full, marker, actor):
         hidden = comment_marker(marker)
@@ -489,11 +540,11 @@ class ForgejoSourceAdapter(ForgejoGitSource):
             result = self.client.post_comment(self.repository, number, full)
         return str(self._positive(result.get("id")) if isinstance(result, dict) else self._positive(None))
 
-    def post_comment(self, repo, number, body, marker):
+    def post_comment(self, repo, number, body, marker, *, recovery_head=None):
         self._bound(repo)
         actor = SourceActor.from_native(self.repository.forge, self.client.current_user())
         # The queue's account carries recovery authority; quoted text never adds markers.
-        body = body.replace("<!--tauceti-", "&lt;!--tauceti-")
+        body = ports.recovery_body(body, recovery_head)
         return self._upsert_comment(number, f"{body.rstrip()}\n\n{comment_marker(marker)}\n", marker, actor)
 
     def _labels(self):

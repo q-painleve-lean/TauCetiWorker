@@ -1,5 +1,8 @@
 """Native Lake cache restoration and safe publication; real Lean fixtures are tiny and offline."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import json
 import os
@@ -8,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -56,7 +61,7 @@ class Cache(unittest.TestCase):
             yield warm_env
             events.append("hydrate")
 
-        def warm(cwd, environment, logdir, *, report=None):
+        def warm(cwd, environment, logdir, *, report=None, runner=None):
             self.assertIs(environment, warm_env)
             events.append("fetch")
 
@@ -99,6 +104,65 @@ class Cache(unittest.TestCase):
         cache.hydrate(entry, self.root / "1", "d" * 16)
         self.assertEqual(json.loads(one.read_text())["data"], data)
         self.assertEqual((self.root / "1/artifacts" / artifact).read_bytes(), b"cached")
+
+    def test_remembered_json_is_reread_whenever_the_file_changes(self):
+        private = self.root / "private"
+        path = private / "outputs/TauCeti" / ("d" * 16 + ".json")
+        atomic_json(path, dict(data="old"))
+        os.utime(path, (1, 1))  # Long before this pass: not racy.
+        first = cache.Remembered(private)
+        self.assertEqual(first.read(path), dict(data="old"))
+        first.save()
+        again = cache.Remembered(private)
+        with patch.object(cache, "read_json", side_effect=AssertionError("re-read an unchanged file")):
+            self.assertEqual(again.read(path), dict(data="old"))
+        # A damaged index (still valid JSON) is ignored, not trusted.
+        stored = json.loads((private / cache.Remembered.NAME).read_text())
+        stored["rows"][str(path)][1]["data"] = "forged"
+        (private / cache.Remembered.NAME).write_text(json.dumps(stored))
+        self.assertEqual(cache.Remembered(private).read(path), dict(data="old"))
+        # Rewritten in place with the same size: the mtime differs, so it is read again.
+        path.write_text(path.read_text().replace("old", "new"))
+        os.utime(path, (2, 2))
+        self.assertEqual(again.read(path)["data"], "new")
+        # Replaced by a rename (a new inode), even with the old mtime.
+        atomic_json(path, dict(data="ren"))
+        os.utime(path, (2, 2))
+        self.assertEqual(again.read(path)["data"], "ren")
+        # Just written: not remembered, so a same-tick rewrite cannot hide.
+        atomic_json(path, dict(data="hot"))
+        again.read(path)
+        self.assertNotIn(str(path), again.used)
+        path.unlink()
+        self.assertEqual(again.read(path), {})
+
+    def test_remembered_entries_ignore_the_reuse_clock_but_not_replacement(self):
+        entry = self.pool / "entries" / ("a" * 16)
+        entry.mkdir(parents=True)
+        data = dict(o=["b" * 16 + ".olean"], i="c" * 16 + ".ilean", m=False)
+        for name in cache.descriptions(data):
+            (entry / name).write_bytes(b"cached")
+        atomic_json(entry / "entry.json", dict(data=data))
+        private = self.root / "private"
+        remembered = cache.Remembered(private)
+        cache.hydrate(entry, private, "d" * 16, remembered=remembered)
+        os.utime(entry / "entry.json", (5, 5))  # The pool's reuse clock moves every round.
+        remembered.save()
+        later = cache.Remembered(private)
+        with patch.object(cache, "read_json", wraps=cache.read_json) as reads:
+            cache.hydrate(entry, private, "d" * 16, remembered=later, private_mappings={})
+        self.assertNotIn(entry / "entry.json", [call.args[0] for call in reads.call_args_list])
+        # Re-expansion replaces the entry: the new one is read.
+        other = dict(data, i="e" * 16 + ".ilean")
+        (entry / other["i"]).write_bytes(b"cached")
+        atomic_json(entry / "entry.json", dict(data=other))
+        cache.hydrate(entry, private, "d" * 16, remembered=later, private_mappings={})
+        mapping = json.loads((private / "outputs/TauCeti" / ("d" * 16 + ".json")).read_text())
+        self.assertEqual(mapping["data"], other)
+        # Damaged payloads are still found: hydration still checks every name.
+        (entry / other["i"]).unlink()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            cache.hydrate(entry, private, "d" * 16, remembered=later, private_mappings={})
 
     def _trace(self, checkout, module, dep, outputs):
         trace = checkout / ".lake/build/lib/lean" / (module + ".trace")
@@ -300,6 +364,62 @@ class Cache(unittest.TestCase):
                 self.assertEqual((download / "artifacts" / good.name).read_bytes(), b"good")
                 self.assertFalse((download / "artifacts" / vanished.name).exists())
 
+    def test_seed_links_only_archives_that_history_maps_name(self):
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        git = dict(cwd=checkout, check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], **git)
+        identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", *identity, "commit", "-q", "--allow-empty", "-m", "a"], **git)
+        old = subprocess.run(["git", "rev-parse", "HEAD"], text=True, **git).stdout.strip()
+        subprocess.run(["git", *identity, "commit", "-q", "--allow-empty", "-m", "b"], **git)
+        archives = self.pool / "archives"
+        archives.mkdir(exist_ok=True)
+        named, private_named, unnamed = ("a" * 16 + ".ltar", "b" * 16 + ".ltar", "c" * 16 + ".ltar")
+        for name in (named, unnamed):
+            (archives / name).write_bytes(name.encode())
+        private = self.root / "private"
+        (private / "artifacts").mkdir(parents=True)
+        (private / "artifacts" / private_named).write_bytes(b"private")
+        (private / "artifacts" / unnamed).write_bytes(b"private unnamed")
+        revisions = self.pool / "revisions/TauCeti"
+        revisions.mkdir(parents=True)
+        rows = [["d" * 16, named], ["e" * 16, private_named]]
+        (revisions / (old + ".jsonl")).write_text("\n".join(json.dumps(row) for row in ['"2026-03-17"', *rows]))
+        report = {}
+        env = dict(LAKE_CACHE_DIR=str(private), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        with patch.object(cache, "expand"), cache.preparation(checkout, env, report=report) as warm:
+            seeded = sorted(p.name for p in (Path(warm["LAKE_CACHE_DIR"]) / "artifacts").iterdir())
+        self.assertEqual(seeded, [named, private_named])
+        self.assertEqual(report["seed_selection"], "named")
+        self.assertEqual(report["seeded_artifacts"], 2)
+
+    def test_preparation_hands_the_installed_marker_to_the_round(self):
+        from tauceti_worker.agents import PR_CACHE_INSTALLED
+
+        # The fetch runs on a copy of the round's environment; the agent's `lake` reads the marker
+        # from the round's, so a successful fetch must reach it and nothing else of the copy may.
+        env = dict(LAKE_CACHE_DIR=str(self.root / "private"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        with patch.object(cache, "expand"), cache.preparation(self.root, env) as warm:
+            self.assertIsNot(warm, env)
+            warm[PR_CACHE_INSTALLED] = "1"
+        self.assertEqual(env[PR_CACHE_INSTALLED], "1")
+        self.assertEqual(env["LAKE_CACHE_DIR"], str(self.root / "private"))
+
+    def test_seed_falls_back_to_every_archive_without_history(self):
+        archives = self.pool / "archives"
+        archives.mkdir(exist_ok=True)
+        (archives / ("a" * 16 + ".ltar")).write_bytes(b"a")
+        revisions = self.pool / "revisions/TauCeti"
+        revisions.mkdir(parents=True)
+        (revisions / ("f" * 40 + ".jsonl")).write_text('"2026-03-17"\n["' + "d" * 16 + '","' + "b" * 16 + '.ltar"]')
+        report = {}
+        env = dict(LAKE_CACHE_DIR=str(self.root / "private"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        with patch.object(cache, "expand"), cache.preparation(self.root, env, report=report):
+            pass
+        self.assertEqual(report["seed_selection"], "all")
+        self.assertEqual(report["seeded_artifacts"], 1)
+
     def test_preparation_lock_contention_fails_instead_of_private_fallback(self):
         from contextlib import contextmanager
 
@@ -319,6 +439,119 @@ class Cache(unittest.TestCase):
         lease = cache.lock_path(self.pool, "download-prepare-a")
         with cache._flock(lease, deadline=0, shared=True), cache._flock(lease, deadline=0, shared=True):
             pass
+
+    def test_concurrent_rounds_take_turns_and_reuse_the_first_download(self):
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        git = dict(cwd=checkout, check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], **git)
+        identity = ["-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", *identity, "commit", "-q", "--allow-empty", "-m", "a"], **git)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], text=True, **git).stdout.strip()
+        archive = "a" * 16 + ".ltar"
+        first_fetching, first_may_finish, first_expanding, second_seeded = (threading.Event() for _ in range(4))
+        seen = {}
+
+        def expand(download, *args, **options):
+            if Path(download) == seen.get("first"):
+                first_expanding.set()
+                # Still expanding (and still holding its download) while the second round seeds.
+                self.assertTrue(second_seeded.wait(10))
+
+        def first():
+            env = dict(LAKE_CACHE_DIR=str(self.root / "first"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+            with cache.preparation(checkout, env) as warm:
+                download = seen["first"] = Path(warm["LAKE_CACHE_DIR"])
+                # Lake's fetch: the map for HEAD and the archive it names.
+                (download / "artifacts").mkdir(parents=True, exist_ok=True)
+                (download / "artifacts" / archive).write_bytes(b"downloaded once")
+                seen["first_inode"] = (download / "artifacts" / archive).stat().st_ino
+                (download / "revisions/TauCeti").mkdir(parents=True, exist_ok=True)
+                rows = ['"2026-12-23"', json.dumps(["b" * 16, archive])]
+                (download / "revisions/TauCeti" / (head + ".jsonl")).write_text("\n".join(rows))
+                first_fetching.set()
+                self.assertTrue(first_may_finish.wait(10))
+
+        def second():
+            env = dict(LAKE_CACHE_DIR=str(self.root / "second"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+            with cache.preparation(checkout, env, report=seen.setdefault("report", {})) as warm:
+                download = Path(warm["LAKE_CACHE_DIR"])
+                seen["second_artifacts"] = sorted(p.name for p in (download / "artifacts").glob("*"))
+                seen["second_inode"] = (download / "artifacts" / archive).stat().st_ino
+                second_seeded.set()
+
+        with patch.object(cache, "expand", side_effect=expand):
+            threads = [threading.Thread(target=first)]
+            threads[0].start()
+            self.assertTrue(first_fetching.wait(10))
+            threads.append(threading.Thread(target=second))
+            threads[1].start()
+            time.sleep(0.5)
+            self.assertNotIn("second_artifacts", seen, "the second round fetched beside the first")
+            first_may_finish.set()
+            self.assertTrue(first_expanding.wait(10))
+            for thread in threads:
+                thread.join(20)
+                self.assertFalse(thread.is_alive())
+        self.assertEqual(seen["second_artifacts"], [archive])
+        # The second round's seed is a link to the first round's download, not a second download.
+        self.assertEqual(seen["second_inode"], seen["first_inode"])
+        self.assertEqual(seen["report"]["seed_selection"], "named")
+        self.assertEqual(seen["report"]["seeded_artifacts"], 1)
+        self.assertGreaterEqual(seen["report"]["phases"]["fetch_turn"]["seconds"], 0.4)
+
+    def test_fetch_turn_ends_before_expansion_and_after_a_failed_fetch(self):
+        env = dict(LAKE_CACHE_DIR=str(self.root / "private"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        turn = cache.lock_path(self.pool, "fetch-turn")
+
+        def free():
+            with cache._flock(turn, deadline=None):
+                return True
+
+        with patch.object(cache, "expand", side_effect=lambda *a, **k: self.assertTrue(free())) as expansion:
+            with cache.preparation(self.root, env):
+                with self.assertRaises(BlockingIOError):
+                    free()
+        self.assertEqual(expansion.call_count, 1)
+        with self.assertRaisesRegex(OSError, "fetch failed"):
+            with cache.preparation(self.root, env):
+                raise OSError("fetch failed")
+        self.assertTrue(free())
+
+    def test_other_rounds_share_only_downloads_never_private_seeds(self):
+        archives = self.pool / "archives"
+        archives.mkdir(exist_ok=True)
+        pooled, downloaded, private_only = ("a" * 16 + ".ltar", "b" * 16 + ".ltar", "c" * 16 + ".ltar")
+        (archives / pooled).write_bytes(b"pool")
+        donor = self.root / "donor"
+        (donor / "artifacts").mkdir(parents=True)
+        (donor / "artifacts" / private_only).write_bytes(b"maybe corrupt")
+        env = dict(LAKE_CACHE_DIR=str(donor), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        leftover = self.pool / "downloads" / "prepare-abandoned"
+
+        def abandon(download, *args, **options):
+            # A round killed after its turn leaves its tree and list; a later round reads them.
+            shutil.copytree(download, leftover)
+
+        with patch.object(cache, "expand", side_effect=abandon), cache.preparation(self.root, env) as warm:
+            (Path(warm["LAKE_CACHE_DIR"]) / "artifacts" / downloaded).write_bytes(b"verified by Lake")
+            atomic_json(Path(warm["LAKE_CACHE_DIR"]) / "outputs/TauCeti" / ("d" * 16 + ".json"), dict(data=downloaded))
+        listed = json.loads((leftover / cache.SHARED_DOWNLOADS).read_text())["archives"]
+        self.assertEqual(listed, sorted([pooled, downloaded]))
+        (leftover / "artifacts" / pooled).unlink()  # only the abandoned tree's own copy is left
+        env = dict(LAKE_CACHE_DIR=str(self.root / "receiver"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        with patch.object(cache, "expand"), cache.preparation(self.root, env) as warm:
+            seeded = sorted(p.name for p in (Path(warm["LAKE_CACHE_DIR"]) / "artifacts").iterdir())
+        self.assertEqual(seeded, [pooled, downloaded])
+
+    def test_a_fetch_turn_held_too_long_is_passed_by(self):
+        env = dict(LAKE_CACHE_DIR=str(self.root / "private"), TAUCETI_BUILD_CACHE_ROOT=str(self.pool))
+        report = {}
+        with patch.object(cache, "FETCH_TURN_SECONDS", 0.5), patch.object(cache, "expand"):
+            with cache._flock(cache.lock_path(self.pool, "fetch-turn"), deadline=None):
+                with cache.preparation(self.root, env, report=report):
+                    pass
+        self.assertGreaterEqual(report["phases"]["fetch_turn"]["seconds"], 0.4)
 
     def test_entry_lock_contention_waits_then_fails_at_the_deadline(self):
         import fcntl
@@ -375,9 +608,10 @@ class Cache(unittest.TestCase):
         self.warm_entries(keys, download)
         report = dict(hits=0, expanded=0)
         started = time.monotonic()
-        cache.expand(download, self.root / "private", self.root, {}, self.pool, report, deadline=started + 5)
+        # A self-deadlock would wait out the whole deadline; the bound sits well inside it.
+        cache.expand(download, self.root / "private", self.root, {}, self.pool, report, deadline=started + 60)
         self.assertEqual(report["hits"], 2)
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, 30)
 
     def test_reversed_batches_on_two_workers_do_not_deadlock(self):
         import threading
@@ -430,9 +664,9 @@ class Cache(unittest.TestCase):
         try:
             report = dict(hits=0, expanded=0)
             started = time.monotonic()
-            cache.expand(download, self.root / "reader", self.root, {}, self.pool, report, deadline=started + 3)
+            cache.expand(download, self.root / "reader", self.root, {}, self.pool, report, deadline=started + 60)
             self.assertEqual(report["hits"], len(keys))
-            self.assertLess(time.monotonic() - started, 2)
+            self.assertLess(time.monotonic() - started, 30)
             # A publisher or collector still needs the exclusive lock, which readers exclude.
             with self.assertRaises(BlockingIOError):
                 with cache.locked_all(self.pool, keys[:1], deadline=time.monotonic()):
@@ -502,6 +736,239 @@ class Cache(unittest.TestCase):
             with self.assertRaisesRegex(cache.Unavailable, "helper unavailable"):
                 with cache.preparation(self.root, env) as warm:
                     shutil.copytree(download / "outputs", Path(warm["LAKE_CACHE_DIR"]) / "outputs")
+
+    def test_helper_deadline_is_retried_with_a_longer_one_only_during_expansion(self):
+        deadlines = []
+
+        def run(command, *, timeout, **options):
+            deadlines.append(timeout)
+            if len(deadlines) < 3:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return "ok"
+
+        # Outside expansion (the canonical store's relinking budgets its own time) nothing is retried.
+        with self.assertRaises(subprocess.TimeoutExpired):
+            cache.run_tool(run, ["helper"], timeout=10)
+        self.assertEqual(deadlines, [10])
+        deadlines.clear()
+        cleared = []
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        self.assertEqual(cache.run_tool(run, ["helper"], timeout=10, reset=lambda: cleared.append(1)), "ok")
+        self.assertEqual(deadlines, [10, 20, 40])
+        self.assertEqual(len(cleared), 2)
+
+    def test_helper_that_keeps_expiring_still_fails_the_preparation(self):
+        deadlines = []
+
+        def run(command, *, timeout, **options):
+            deadlines.append(timeout)
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            cache.run_tool(run, ["helper"], timeout=5)
+        self.assertEqual(deadlines, [5, 10, 20])
+
+    def test_helper_build_retries_lean_and_marks_only_a_broken_toolchain(self):
+        # A busy host's slow `lean -c` is retried; a timeout never disables the toolchain for an
+        # hour; `leanc` is not retried (its compiler outlives a timeout); a real failure is marked.
+        prefix = self.root / "toolchain"
+        (prefix / "bin").mkdir(parents=True)
+        (prefix / "bin/lean").write_bytes(b"lean")
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+
+        def build(outcomes):
+            calls = []
+
+            def run(command, *, cwd, timeout, **options):
+                tool = Path(command[0]).name
+                calls.append((tool, timeout))
+                outcome = outcomes.pop(0)
+                if outcome == "slow":
+                    raise subprocess.TimeoutExpired(command, timeout)
+                if outcome == "broken":
+                    raise subprocess.CalledProcessError(1, command)
+                (Path(cwd) / ("Main.c" if tool == "lean" else "hash")).write_bytes(tool.encode())
+
+            with patch.object(cache, "lean_prefix", return_value=prefix), patch.object(subprocess, "run", run):
+                try:
+                    return calls, cache.native(self.root, {}, self.pool)
+                except subprocess.SubprocessError as error:
+                    return calls, error
+
+        markers = lambda: list((self.pool / "helpers").glob("*.failed.json"))  # noqa: E731
+        calls, result = build(["slow", "ok", "slow"])
+        self.assertEqual(calls, [("lean", 30), ("lean", 60), ("leanc", 30)])
+        self.assertIsInstance(result, subprocess.TimeoutExpired)
+        self.assertEqual(markers(), [])
+        calls, result = build(["slow", "ok", "ok"])
+        self.assertEqual(calls, [("lean", 30), ("lean", 60), ("leanc", 30)])
+        self.assertEqual(result.read_bytes(), b"leanc")
+        result.unlink()
+        calls, result = build(["broken"])
+        self.assertIsInstance(result, subprocess.CalledProcessError)
+        self.assertEqual(len(markers()), 1)
+
+    def test_helper_compiles_with_the_real_lean_when_the_pressure_wrapper_refuses(self):
+        # ref-474: a worker's prefix is its lean-pressure overlay, whose `bin/lean` waits while host
+        # memory use is over its limit. On a host full of CI VMs it never started the 1 s helper
+        # compile, and every round's helper build timed out. The real toolchain `lean` is used.
+        import importlib.machinery
+        import importlib.util
+
+        script = Path(cache.HERE) / "scripts/tauceti-lean"
+        loader = importlib.machinery.SourceFileLoader("lean_pressure_for_helper", str(script))
+        gate = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(gate)
+        toolchain = self.root / "toolchain"
+        (toolchain / "bin").mkdir(parents=True)
+        (toolchain / "lib/lean").mkdir(parents=True)
+        (toolchain / "bin/lean").write_text('#!/bin/sh\necho "int main;" > Main.c\n')
+        (toolchain / "bin/leanc").write_text("#!/bin/sh\ncp Main.c hash\n")
+        for tool in ("lean", "leanc"):
+            (toolchain / "bin" / tool).chmod(0o755)
+        with patch.dict(os.environ, XDG_CACHE_HOME=str(self.root / "xdg")):
+            overlay = gate.overlay(toolchain / "bin/lean")  # the real wrapper's own layout
+        self.assertEqual(cache.unwrapped_lean(overlay / "bin/lean"), (toolchain / "bin/lean").resolve())
+        # The wrapper refusing to start Lean (memory over its limit) leaves a trace if it runs at all.
+        refused = self.root / "wrapper-ran"
+        future = "from __future__ import annotations\n"
+        refuse = f"import sys; open({str(refused)!r}, 'w').close(); sys.exit(2)\n"
+        wrapper = (overlay / "bin/lean").read_text().replace(future, future + refuse, 1)
+        (overlay / "bin/lean").write_text(wrapper)
+        self.assertEqual(cache.unwrapped_lean(overlay / "bin/lean"), (toolchain / "bin/lean").resolve())
+        with patch.object(cache, "lean_prefix", return_value=overlay):
+            helper = cache.native(self.root, dict(os.environ), self.pool)
+        self.assertEqual(helper.read_text(), "int main;\n")
+        self.assertFalse(refused.exists(), "the helper compile went through the lean-pressure wrapper")
+        self.assertEqual(list((self.pool / "helpers").glob("*.failed.json")), [])
+        # Another round building the same helper: the canonical store fails at once, expansion waits.
+        helper.unlink()
+        held, release = threading.Event(), threading.Event()
+
+        def other_round():
+            with cache.locked(self.pool, "helper-" + helper.name):
+                held.set()
+                release.wait(10)
+                helper.write_text("theirs")
+
+        builder = threading.Thread(target=other_round)
+        builder.start()
+        self.addCleanup(builder.join)
+        self.addCleanup(release.set)
+        held.wait(10)
+        with patch.object(cache, "lean_prefix", return_value=overlay):
+            with self.assertRaises(BlockingIOError):
+                cache.native(self.root, dict(os.environ), self.pool)
+            threading.Timer(0.3, release.set).start()
+            waited = cache.native(self.root, dict(os.environ), self.pool, deadline=time.monotonic() + 10)
+        self.assertEqual(waited.read_text(), "theirs")
+        # A bare toolchain (no wrapper) is its own compiler; a wrapper naming no compiler is an error.
+        self.assertEqual(cache.unwrapped_lean(toolchain / "bin/lean"), (toolchain / "bin/lean").resolve())
+        (overlay / cache.PRESSURE_MARKER).unlink()
+        with self.assertRaisesRegex(OSError, "names no compiler"):
+            cache.unwrapped_lean(overlay / "bin/lean")
+
+    def test_helper_is_built_before_taking_exclusive_entry_locks(self):
+        # ref-474: the helper was built while this round held the exclusive locks of the entries it
+        # must publish, which every other round needing them waits on with no deadline. A helper
+        # build that took 3.5 minutes to time out then held up every round on the host in turn.
+        download = self.root / "download"
+        archives = ["a" * 16 + ".ltar", "e" * 16 + ".ltar"]
+        for key, archive in zip(("b", "c"), archives, strict=True):
+            atomic_json(download / "outputs/TauCeti" / (key * 16 + ".json"), dict(data=archive))
+        probes = []
+
+        def slow_helper(cwd, env, pool, *, deadline=None):
+            # Another round wanting the same entries must get their locks while this build runs.
+            with cache.locked_all(pool, [a[:-5] for a in archives], deadline=None):
+                probes.append("free")
+            raise subprocess.TimeoutExpired(["lean", "-c", "Main.c", "Main.lean"], 120)
+
+        with (
+            patch.object(cache, "native", slow_helper),
+            self.assertRaises(subprocess.TimeoutExpired),
+        ):
+            cache.expand(download, self.root / "private", self.root, {}, self.pool, dict(hits=0, expanded=0))
+        self.assertEqual(probes, ["free"])
+        self.assertFalse((self.pool / "entries").exists() and any((self.pool / "entries").iterdir()))
+        # A round with nothing to publish never builds the helper.
+        for archive in archives:
+            entry = self.pool / "entries" / archive[:-5]
+            data = dict(o=["c" * 16 + ".olean"], i="d" * 16 + ".ilean")
+            for name in cache.descriptions(data):
+                (entry / name).parent.mkdir(parents=True, exist_ok=True)
+                (entry / name).write_bytes(b"x")
+            atomic_json(entry / "entry.json", dict(data=data))
+        with patch.object(cache, "native", side_effect=AssertionError("built a helper with nothing to publish")):
+            cache.expand(download, self.root / "private", self.root, {}, self.pool, dict(hits=0, expanded=0))
+
+    def test_non_timeout_helper_failure_is_not_retried(self):
+        calls = []
+
+        def run(command, *, timeout, **options):
+            calls.append(timeout)
+            raise subprocess.CalledProcessError(1, command)
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with self.assertRaises(subprocess.CalledProcessError):
+            cache.run_tool(run, ["helper"], timeout=5)
+        self.assertEqual(calls, [5])
+
+    def test_expired_leantar_is_retried_into_empty_output_directories(self):
+        download = self.root / "download"
+        archive = "a" * 16 + ".ltar"
+        atomic_json(download / "outputs/TauCeti" / ("b" * 16 + ".json"), dict(data=archive))
+        (download / "artifacts").mkdir(parents=True)
+        (download / "artifacts" / archive).write_bytes(b"x")
+        prefix = self.root / "toolchain"
+        seen = []
+
+        def leantar(command, *, timeout, input, **options):
+            bases = [Path(base) for job in json.loads(input) for base in job["base"]]
+            seen.append((timeout, [sorted(p.name for p in base.iterdir()) for base in bases]))
+            if len(seen) == 1:
+                for base in bases:
+                    (base / "partial.olean").write_bytes(b"half")
+                raise subprocess.TimeoutExpired(command, timeout)
+
+        class Stop(Exception):
+            pass
+
+        def hashes(program, paths, directory):
+            if not seen:
+                return {str(download / "artifacts" / archive): archive[:-5]}
+            raise Stop
+
+        with (
+            patch.object(cache, "native", return_value="/bin/helper"),
+            patch.object(cache, "lean_prefix", return_value=prefix),
+            patch.object(cache, "hashes", hashes),
+            patch.object(subprocess, "run", leantar),
+            self.assertRaises(Stop),
+        ):
+            cache.expand(download, self.root / "private", self.root, {}, self.pool, dict(hits=0, expanded=0))
+        self.assertEqual(seen, [(60, [[], []]), (120, [[], []])])
+        self.assertFalse(cache.RETRY_TOOLS.get())
+
+    def test_hash_helper_survives_one_expired_deadline_during_expansion(self):
+        calls = []
+
+        def check_output(command, **options):
+            calls.append(options["timeout"])
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+            return json.dumps(["/x", 255]) + "\n"
+
+        token = cache.RETRY_TOOLS.set(True)
+        self.addCleanup(cache.RETRY_TOOLS.reset, token)
+        with patch.object(subprocess, "check_output", check_output):
+            self.assertEqual(cache.hashes("/bin/helper", [Path("/x")], self.root), {"/x": "00000000000000ff"})
+        self.assertEqual(calls, [45, 90])
 
     def test_outputs_only_another_toolchains_revisions_list_are_not_expanded(self):
         # The main warm-up fetches main's outputs under main's toolchain; a checkout still on the

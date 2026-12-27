@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,13 +19,30 @@ import time
 from pathlib import Path
 
 from .config import Config, Die, legacy_project, log, worker_state_root
-from .paths import DATA_PARTS, HERE, canonical_candidate, legacy_data_root, self_env
+from .paths import DATA_PARTS, HERE, PLATFORM_EXECUTABLES, canonical_candidate, legacy_data_root, self_env
 from .runtime_status import atomic_json, read_json
 
 LIFETIME = 3 * 86400
 # Agent transcripts are the per-turn record of a round; keep a month of them. Claude prunes its own
 # (cleanupPeriodDays in the isolated settings); Codex keeps every session forever.
 TRANSCRIPT_LIFETIME = 30 * 86400
+# A worker's private Lake store (`LAKE_CACHE_DIR`) has no eviction of its own. Where the host sets a
+# cap, the store is measured at most this often at a round boundary, each walk bounded in time.
+LAKE_STORE_CHECK_SECONDS = 1800
+LAKE_STORE_WALK_SECONDS = 60.0
+LAKE_STORE_POLICY = "lake-store.json"
+# Review scratch whose rendered output no code path can reconcile (a plan, but neither a publication
+# receipt nor a review context; see `_unreconcilable`) keeps that output, but loses its review inputs
+# once untouched this long, a few directories per cleanup command: the inputs are about 50k files a
+# directory, and a burst of unlinks churns the host's filesystem metadata.
+# `TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN` overrides the count (0: keep them).
+ABANDONED_REVIEW_AGE = 7 * 86400
+ABANDONED_REVIEW_PER_RUN = 8
+ABANDONED_REVIEW_SECONDS = 180.0
+# The review engine's copies of its inputs; everything else in a review directory is its output.
+REVIEW_INPUTS = ("code", "mathlib", "roadmap")
+LAKE_STORE_MARKER = "lake-store-size.json"
+GIB = 1024**3
 
 
 def safe(path, root):
@@ -59,7 +77,7 @@ def open_files():
 
 # macOS system agents that run as the user yet refuse inspection, and cannot use worker data.
 # Not /usr/bin or /bin in general: git, sh and python live there.
-_PLATFORM_EXECUTABLES = ("/System/", "/usr/libexec/", "/usr/bin/login")
+_PLATFORM_EXECUTABLES = PLATFORM_EXECUTABLES
 
 
 def _open_files_psutil():
@@ -79,7 +97,7 @@ def _open_files_psutil():
             paths = [item.path for item in process.open_files()]
         except psutil.NoSuchProcess:
             continue
-        except (psutil.Error, OSError):
+        except (psutil.Error, OSError, RuntimeError):  # macOS proc_pidinfo failures are RuntimeError
             try:
                 if process.exe().startswith(_PLATFORM_EXECUTABLES):
                     continue
@@ -88,7 +106,7 @@ def _open_files_psutil():
             except (psutil.Error, OSError):
                 pass
             return None  # Missing observations never mean that diagnostics are unused.
-        with contextlib.suppress(psutil.Error, OSError, TypeError):
+        with contextlib.suppress(psutil.Error, OSError, RuntimeError, TypeError):
             if cwd := process.cwd():
                 paths.append(cwd)
         for path in paths:
@@ -170,14 +188,21 @@ def mount_points():
         return None
 
 
-def _remove(path, root, report, *, dry=False, check_users=True, opened=None, mounts=...):
-    """Rename first: a crash leaves an explicitly owned, resumable deletion."""
+def _remove(path, root, report, *, dry=False, check_users=True, opened=None, mounts=..., walkers=True):
+    """Rename first: a crash leaves an explicitly owned, resumable deletion.
+
+    ``walkers=False`` (checkout preparation only): read-only directory descriptors, as a
+    filesystem-wide search holds them, do not protect the tree (``live_use.live_users``)."""
     if not safe(path, root) or not path.exists():
         return
     from .live_use import live_users
 
     info = path.stat()
-    in_use = ((info.st_dev, info.st_ino) in opened) if opened is not None else check_users and live_users(path)
+    in_use = (
+        ((info.st_dev, info.st_ino) in opened)
+        if opened is not None
+        else check_users and live_users(path, walkers=walkers)
+    )
     if mounts is ...:
         mounts = mount_points()
     target = canonical_candidate(path)
@@ -239,6 +264,17 @@ def cache_roots(cfg):
         return []
     home, anchor = located
     return [(home / ".cache" / name, anchor) for name in ("lake", "mathlib")]
+
+
+def pressure_roots(cfg, *, live):
+    """The caches a pressure request may clear: `cache_roots`, less a live worker's Lake store.
+
+    A running loop's next build fetches its whole Lake store again as single-link files, so
+    clearing it frees nothing for longer than a round. On chungus2 (24 Dec 2026) each pressure
+    request moved one 7.5 GiB copy from the selected worker to the next, while three byte-identical
+    copies stayed on disk. The store's own cap (`lake_store_over_cap`), the critical path and an
+    expired generation still clear it, and so does pressure on a worker with no loop running."""
+    return [(path, anchor) for path, anchor in cache_roots(cfg) if not (live and path.name == "lake")]
 
 
 def expire_transcripts(cfg, report, *, now, dry=False, opened=None, mounts=...):
@@ -313,6 +349,15 @@ def _evict_tree(cfg, tree, anchor, report, *, dry=False, discard=False):
         dirs[:] = [name for name in dirs if name not in caches]
 
 
+def source_checkouts(cfg):
+    """A worker's per-source checkouts (`state/sources/<id>/checkout`), which also outlive rounds."""
+    root = cfg.state / "sources"
+    try:
+        return sorted(p for p in root.glob("*/checkout") if not p.is_symlink() and not p.parent.is_symlink())
+    except OSError:
+        return []
+
+
 def evict_workspace(cfg, report, *, dry=False):
     """Only the active generation; unrelated retained history never enters a round-start walk."""
     from .round_worktrees import parked_lake
@@ -321,6 +366,9 @@ def evict_workspace(cfg, report, *, dry=False):
     evict_tree(cfg, cfg.checkout, anchor, report, dry=dry)
     # Between rounds a worktree host keeps the worker's `.lake` beside its (removed) worktree.
     evict_tree(cfg, parked_lake(cfg), anchor, report, dry=dry)
+    for checkout in source_checkouts(cfg):
+        evict_tree(cfg, checkout, cfg.state, report, dry=dry)
+        evict_tree(cfg, checkout.with_name(checkout.name + ".lake-between-rounds"), cfg.state, report, dry=dry)
     for path, root in cache_roots(cfg):
         remove(path.with_name(path.name + ".retention-deleting"), root, report, dry=dry)
         remove(path, root, report, dry=dry)
@@ -333,41 +381,195 @@ def collect_retired(cfg, report, *, now, dry=False, discard_checkout=False):
 
         evict_tree(cfg, cfg.checkout, anchor, report, dry=dry, discard=True)
         remove(parked_lake(cfg), anchor, report, dry=dry)
+        # Workers keep a worktree per source too; Git's record of each is pruned by the next round.
+        for checkout in source_checkouts(cfg):
+            evict_tree(cfg, checkout, cfg.state, report, dry=dry, discard=True)
+            remove(checkout.with_name(checkout.name + ".lake-between-rounds"), cfg.state, report, dry=dry)
+
+
+class ProcessReferences:
+    """One /proc inventory shared by the in-use checks of a cleanup pass, retaken once older than
+    ``max_age`` seconds. Rescanning /proc per directory cost millions of reads per run.
+
+    It is evidence only for directories already deletable (owner finished or stopped) when the
+    scan began: a reviewer that outlives its owner existed by then, so the scan saw its
+    references. ``after`` forces a scan begun after that observation."""
+
+    def __init__(self, max_age=30.0):
+        self.max_age = max_age
+        self.taken = None
+        self.value = None
+
+    def users(self, path, *, after=None):
+        from . import live_use
+
+        clock = time.monotonic()
+        if self.taken is None or clock - self.taken > self.max_age or (after is not None and self.taken <= after):
+            self.taken = time.monotonic()
+            self.value = live_use.process_references()
+        return live_use.referenced_users(path, self.value)
+
+
+def _unreconcilable(path, owner, now):
+    """Rendered review output that no code path can reconcile, from a run that finished and has
+    been untouched for ``ABANDONED_REVIEW_AGE``. Review engines before durable publication
+    (TauCetiReview #229, 11 Nov 2026) wrote a plan and posted in the same run, with neither
+    ``publication.json`` nor ``review-context.json``. ``review_runtime.recover`` needs one of those
+    records to republish and ``pending_reviews`` withholds a head only for one, so such a directory
+    is kept for ever and nothing reads it. Its output may still be unpublished (a failed post), so
+    only its inputs go. Current engines write the context before any inference."""
+    if owner.get("finished") is not True:
+        return False
+    names = ("publication.json", "review-context.json")
+    if any((path / name).exists() or (path / name).is_symlink() for name in names):
+        return False
+    stamp = _review_stamp(path)
+    return stamp is not None and now - stamp >= ABANDONED_REVIEW_AGE
+
+
+def _review_stamp(path):
+    """When a review directory's run last recorded anything: the owner's finish or a plan. Not the
+    directory's own mtime, which taking ``live.lock`` for the first time moves."""
+    stamps = []
+    for name in ("owner.json", "post_plan.json", "plan.json"):
+        with contextlib.suppress(FileNotFoundError):
+            stamps.append((path / name).lstat().st_mtime)
+    return max(stamps, default=None)
+
+
+def _review_inputs(path):
+    """The input copies left in a review directory, including an interrupted deletion of one."""
+    found = []
+    for name in REVIEW_INPUTS:
+        for candidate in (path / name, path / (name + ".retention-deleting")):
+            if candidate.is_symlink() or candidate.exists():
+                found.append(candidate)
+    return found
+
+
+def abandoned_review_limit(env=None):
+    """How many unreconcilable review directories one cleanup command trims."""
+    env = os.environ if env is None else env
+    raw = env.get("TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN")
+    if raw is None:
+        return ABANDONED_REVIEW_PER_RUN
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if value < 0:
+        log(f"retention: ignoring TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN={raw!r}; it must be a count (0: none)")
+        return ABANDONED_REVIEW_PER_RUN
+    return value
+
+
+class ReviewTrim:
+    """One cleanup command's allowance for trimming unreconcilable review directories: a count,
+    and ``ABANDONED_REVIEW_SECONDS`` from the first trim, shared by every data root it sweeps."""
+
+    def __init__(self, count, seconds=None):
+        self.left = count
+        self.seconds = ABANDONED_REVIEW_SECONDS if seconds is None else seconds
+        self.until = None
+
+    def allows(self, deadline):
+        if self.left <= 0 or past(deadline):
+            return False
+        if self.until is None:
+            self.until = time.monotonic() + self.seconds
+        return not past(self.until)
+
+
+def _review_scratch_deletable(path, report, *, trim=False, now=None):
+    """Under ``path``'s live.lock: (mount points to pass to ``remove``, the paths to remove), or
+    None (noted). The paths are ``[path]``, or with ``trim`` an unreconcilable directory's inputs."""
+    from . import live_use
+
+    owner = read_json(path / "owner.json")
+    if not (owner.get("finished") or live_use.owner_stopped(owner.get("process"))):
+        note(report, "protected", str(path))
+        return None
+    publication = read_json(path / "publication.json")
+    targets = [path]
+    if ((path / "publication.json").exists() and publication.get("state") not in {"published", "superseded"}) or (
+        not publication
+        and any(
+            (path / name).is_file() and read_json(path / name).get("review_changed") is not False
+            for name in ("post_plan.json", "plan.json")
+        )
+    ):
+        targets = (
+            _review_inputs(path) if trim and _unreconcilable(path, owner, time.time() if now is None else now) else []
+        )
+        if not targets:
+            note(report, "protected", f"{path}: rendered review output awaits reconciliation")
+            return None
+    mounts = mount_points()
+    if mounts is None or any(p == path.resolve() or p.is_relative_to(path.resolve()) for p in mounts):
+        note(report, "protected", str(path))
+        return None
+    return mounts, targets
 
 
 def collect_review_scratch(cfg, report, *, dry=False):
-    """Only worker-owned review inputs; review results and outboxes live elsewhere."""
-    from . import live_use
+    collect_review_scratches([cfg], report, dry=dry)
 
-    parent = cfg.state / "review-work"
-    for path in children(parent, report):
-        if not path.name.startswith("review-") or path.is_symlink() or not path.is_dir():
+
+def collect_review_scratches(configs, report, *, dry=False, deadline=None, trim=None, now=None):
+    """Only worker-owned review inputs; review results and outboxes live elsewhere.
+
+    Two passes share one process inventory: the first selects directories whose owner has
+    finished or stopped, the second rechecks each under its lock against an inventory begun
+    after the selection, and deletes it only if no process references it.
+
+    ``trim`` (a `ReviewTrim`: the cleanup command only, never a round's own collection) also
+    removes the inputs of unreconcilable directories (`_unreconcilable`), oldest first, while it
+    allows; their output stays. The rest wait for a later command."""
+    candidates = []
+    for cfg in configs:
+        if past(deadline):
+            break
+        parent = cfg.state / "review-work"
+        for path in children(parent, report):
+            if not path.name.startswith("review-") or path.is_symlink() or not path.is_dir():
+                continue
+            try:
+                with locked(path / "live.lock", dry=dry):
+                    found = _review_scratch_deletable(path, report, trim=trim is not None and trim.left > 0, now=now)
+                    if found is not None:
+                        partial = found[1] != [path]
+                        candidates.append((partial, (_review_stamp(path) or 0) if partial else 0, path, parent))
+            except (BlockingIOError, FileNotFoundError):
+                continue
+            except OSError as error:
+                note(report, "errors", f"{path}: {error}")
+    # Ordinary scratch first, then unreconcilable output oldest first.
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    selected = time.monotonic()
+    references = ProcessReferences()
+    for partial, _, path, parent in candidates:
+        if partial and not trim.allows(deadline):
+            note(report, "protected", f"{path}: unreconcilable review inputs, deferred to a later run")
             continue
         try:
             with locked(path / "live.lock", dry=dry):
-                owner = read_json(path / "owner.json")
-                if not (owner.get("finished") or live_use.owner_stopped(owner.get("process"))) or live_use.live_users(
-                    path
-                ):
+                found = _review_scratch_deletable(path, report, trim=partial, now=now)
+                if found is None:
+                    continue
+                mounts, targets = found
+                if references.users(path, after=selected):
                     note(report, "protected", str(path))
                     continue
-                publication = read_json(path / "publication.json")
-                if (
-                    (path / "publication.json").exists() and publication.get("state") not in {"published", "superseded"}
-                ) or (
-                    not publication
-                    and any(
-                        (path / name).is_file() and read_json(path / name).get("review_changed") is not False
-                        for name in ("post_plan.json", "plan.json")
-                    )
-                ):
-                    note(report, "protected", f"{path}: rendered review output awaits reconciliation")
-                    continue
-                mounts = mount_points()
-                if mounts is None or any(p == path.resolve() or p.is_relative_to(path.resolve()) for p in mounts):
-                    note(report, "protected", str(path))
-                    continue
-                remove(path, parent, report, dry=dry, check_users=False, mounts=mounts)
+                if partial:
+                    # The inventory may have taken the slice: check again just before deleting.
+                    if not trim.allows(deadline):
+                        note(report, "protected", f"{path}: unreconcilable review inputs, deferred to a later run")
+                        continue
+                    trim.left -= 1
+                for target in targets:
+                    remove(target, path if partial else parent, report, dry=dry, check_users=False, mounts=mounts)
+                if partial and not dry and not _review_inputs(path):  # Staged copies count as left.
+                    report["abandoned_review_work"] = report.get("abandoned_review_work", 0) + 1
         except (BlockingIOError, FileNotFoundError):
             continue
         except OSError as error:
@@ -394,8 +596,142 @@ def review_workspace(cfg):
             collect_review_scratch(cfg, fresh_report())
 
 
-def recycle(cfg, *, now=None, dry=False):
-    """At a round boundary, a generation expires even if short rounds kept using it."""
+def _host_workers_state_dir():
+    """The login user's workers state directory, even after Linux HOME isolation.
+
+    Managed workers inherit `TAUCETI_WORKERS_STATE_DIR`; a standalone worker's isolated HOME would
+    otherwise move the default beneath its own state, away from the host's policy file."""
+    from .worker_manager import workers_state_dir
+
+    if sys.platform == "linux" and not (
+        os.environ.get("TAUCETI_WORKERS_STATE_DIR") or os.environ.get("XDG_STATE_HOME")
+    ):
+        import pwd
+
+        return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "tauceti" / "workers"
+    return workers_state_dir()
+
+
+def lake_store_cap(env=None):
+    """The host's cap on each worker's private Lake store, in bytes; None when unset or off.
+
+    `TAUCETI_LAKE_STORE_CAP_GIB` overrides `cap_gib` in `<workers state>/lake-store.json`, which is
+    read at every round boundary, so setting or changing it needs no restart. An invalid value is
+    logged and treated as no cap: this runs inside recycling, which must not fail on it."""
+    env = os.environ if env is None else env
+    raw = env.get("TAUCETI_LAKE_STORE_CAP_GIB")
+    source = "TAUCETI_LAKE_STORE_CAP_GIB"
+    if raw is None:
+        path = _host_workers_state_dir() / LAKE_STORE_POLICY
+        raw = read_json(path).get("cap_gib")
+        source = f"cap_gib in {path}"
+    if raw is None or (isinstance(raw, str) and raw.strip().lower() in ("", "off")):
+        return None
+    try:
+        if isinstance(raw, bool):
+            raise ValueError
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        log(f"retention: ignoring {source}={raw!r}; it must be a non-negative number of GiB (0 or off: no cap)")
+        return None
+    return int(value * GIB) or None
+
+
+def private_bytes(root, *, limit, deadline):
+    """Allocated bytes of the inodes whose every link lies under *root*: what deleting it frees.
+
+    A file hard-linked from the shared build pool or a checkout has a link outside, so it is not
+    counted. Symlinks and other filesystems are never entered. Returns (bytes, verdict): "over"
+    once the count passes *limit* (the walk stops there), "under" after a complete walk, and
+    "unknown" when *deadline* (time.monotonic()) passed first."""
+    root = Path(root)
+    try:
+        device = root.lstat().st_dev
+    except FileNotFoundError:
+        return 0, "under"
+    total = 0
+    shared = {}  # (dev, ino) -> [links seen under root, st_nlink, bytes]
+    stack = [root]
+    while stack:
+        if time.monotonic() > deadline:
+            return total, "unknown"
+        directory = stack.pop()
+        try:
+            entries = os.scandir(directory)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        with entries:
+            for seen, entry in enumerate(entries):
+                # Lake's artifacts/ is one flat directory, so the deadline is checked within it too.
+                if seen % 1024 == 1023 and time.monotonic() > deadline:
+                    return total, "unknown"
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    if info.st_dev == device:
+                        stack.append(entry.path)
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                # Allocated bytes; zero is real (a sparse file), only a missing field falls back.
+                blocks = getattr(info, "st_blocks", None)
+                size = info.st_size if blocks is None else blocks * 512
+                if info.st_nlink <= 1:
+                    total += size
+                    if total > limit:
+                        return total, "over"
+                else:
+                    row = shared.setdefault((info.st_dev, info.st_ino), [0, info.st_nlink, size])
+                    row[0] += 1
+    total += sum(size for seen, links, size in shared.values() if seen >= links)
+    return total, ("over" if total > limit else "under")
+
+
+def lake_store_over_cap(cfg, *, now, dry=False):
+    """The worker's private Lake store, as [(path, anchor)], when it holds more than the host's cap.
+
+    Only the default store under the worker's own home is measured (`cache_roots`), never an
+    operator-supplied `LAKE_CACHE_DIR`. Deleting it keeps the build tree: the next preparation links
+    the pool's artifacts back in, and only what the store alone held is rebuilt or copied again."""
+    cap = lake_store_cap()
+    if cap is None:
+        return []
+    lake = [(path, anchor) for path, anchor in cache_roots(cfg) if path.name == "lake"]
+    if not lake or lake[0][0].is_symlink() or not lake[0][0].is_dir():
+        return []
+    marker = cfg.state / LAKE_STORE_MARKER
+    checked = read_json(marker).get("checked_at")
+    if isinstance(checked, (int, float)) and math.isfinite(checked) and 0 <= now - checked < LAKE_STORE_CHECK_SECONDS:
+        return []
+    started = time.monotonic()
+    measured, verdict = private_bytes(lake[0][0], limit=cap, deadline=started + LAKE_STORE_WALK_SECONDS)
+    if not dry:
+        with contextlib.suppress(OSError):
+            atomic_json(
+                marker,
+                dict(checked_at=now, private_bytes=measured, verdict=verdict, cap_bytes=cap),
+            )
+    if verdict == "unknown":
+        log(f"retention: Lake store size check stopped after {LAKE_STORE_WALK_SECONDS:.0f}s; retrying later")
+        return []
+    if verdict != "over":
+        return []
+    log(
+        f"retention: {cfg.wid}'s Lake store alone holds over {measured / GIB:.1f} GiB, past the "
+        f"{cap / GIB:g} GiB cap; clearing it (the build tree stays)"
+    )
+    return lake
+
+
+def recycle(cfg, *, now=None, dry=False, live=False):
+    """At a round boundary, a generation expires even if short rounds kept using it.
+
+    ``live``: the worker's own loop calls this between its rounds. A pressure request then leaves
+    its default Lake store alone (``pressure_roots``)."""
     now = time.time() if now is None else now
     marker = cfg.state / "cache-generation.json"
     row = read_json(marker)
@@ -429,7 +765,7 @@ def recycle(cfg, *, now=None, dry=False):
         usage = shutil.disk_usage(location)
         latched = read_json(activity_root() / f"critical-{location.stat().st_dev}.json").get("active", False)
         critical |= usage.free < headroom(usage.total, CRITICAL) or (
-            latched and usage.free < headroom(usage.total, LOW)
+            latched and usage.free < headroom(usage.total, LOW, scaled=False)
         )
     # Emergency reclamation must not depend on collector availability or its records.
     # Ordinary pressure still targets one worker and preserves young build trees.
@@ -439,44 +775,231 @@ def recycle(cfg, *, now=None, dry=False):
         and request.get("until", 0) > now
         and (not valid or request.get("requested_at", 0) > last_pressure)
     )
-    if valid and not forced and now - born < LIFETIME and not pending:
+    over_cap = lake_store_over_cap(cfg, now=now, dry=dry)
+    if valid and not forced and now - born < LIFETIME and not pending and not over_cap:
         return report
-    # These paths were renamed only after being eligible for disposal. Retry them without
-    # removing younger replacement workspaces.
-    for path, root in pending:
-        remove(path, root, report, dry=dry)
-    if not valid and not forced:
+    # Deleting this worker's caches: a between-rounds relink must not be walking them.
+    from .background_relink import paused
+
+    with contextlib.nullcontext(True) if dry else paused(cfg.state) as idle:
+        if not idle:
+            note(report, "protected", f"{cfg.state}: a between-rounds relink holds the build tree")
+            return report
+        # These paths were renamed only after being eligible for disposal. Retry them without
+        # removing younger replacement workspaces.
+        for path, root in pending:
+            remove(path, root, report, dry=dry)
+        for path, root in over_cap:
+            remove(path, root, report, dry=dry)
+        if not valid and not forced:
+            if not dry:
+                try:
+                    atomic_json(marker, dict(started_at=now))
+                except OSError as error:
+                    note(report, "errors", str(error))
+            return report
+        if not forced and now - born < LIFETIME:
+            return report
+        cache_result = fresh_report(now)
+        private_only = forced and not critical and (not valid or now - born < LIFETIME)
+        if private_only:
+            # Drop old private artifact-store references, retaining the warm build tree.
+            for path, anchor in pressure_roots(cfg, live=live):
+                remove(path, anchor, cache_result, dry=dry)
+        else:
+            evict_workspace(cfg, cache_result, dry=dry)
+        merge_report(report, cache_result)
+        # A blocked candidate must not keep every other cache in an expired generation. Renamed
+        # deletions retry independently; paths still in use can wait for the next generation boundary.
         if not dry:
             try:
-                atomic_json(marker, dict(started_at=now))
+                atomic_json(
+                    marker,
+                    dict(
+                        started_at=born if valid and private_only else now,
+                        last_pressure_at=now if forced else row.get("last_pressure_at", 0),
+                    ),
+                )
             except OSError as error:
                 note(report, "errors", str(error))
         return report
-    if not forced and now - born < LIFETIME:
-        return report
-    cache_result = fresh_report(now)
-    private_only = forced and not critical and (not valid or now - born < LIFETIME)
-    if private_only:
-        # Drop old private artifact-store references, retaining the warm build tree.
-        for path, anchor in cache_roots(cfg):
-            remove(path, anchor, cache_result, dry=dry)
-    else:
-        evict_workspace(cfg, cache_result, dry=dry)
-    merge_report(report, cache_result)
-    # A blocked candidate must not keep every other cache in an expired generation. Renamed
-    # deletions retry independently; paths still in use can wait for the next generation boundary.
-    if not dry:
-        try:
-            atomic_json(
-                marker,
-                dict(
-                    started_at=born if valid and private_only else now,
-                    last_pressure_at=now if forced else row.get("last_pressure_at", 0),
-                ),
+
+
+IDLE_TRASH = ".idle-reclaim.retention-deleting"
+
+
+def worker_build_trees(cfg):
+    """[(checkouts, [(tree, trash)])] of the generated data through which a worker links pool
+    entries: each of its checkouts' `.lake/build`, in place or parked between rounds, and last its
+    default Lake store (checkouts None: it serves them all). Dependency checkouts
+    (`.lake/packages`) stay: they are not pool data and are slow to restore.
+
+    Each tree is staged for deletion outside the `.lake` a round may move (`round_worktrees._park`),
+    beside its checkout on the same filesystem, under a name only this collector uses, so neither
+    a round nor ``recycle`` races it."""
+    checkouts = [cfg.checkout]
+    with contextlib.suppress(OSError):
+        sources = cfg.state / "sources"
+        if sources.is_dir() and not sources.is_symlink():
+            # Also a source whose released worktree left only its parked `.lake` behind.
+            checkouts += sorted(p / "checkout" for p in sources.iterdir() if p.is_dir() and not p.is_symlink())
+    groups = []
+    for checkout in checkouts:
+        parked = checkout.with_name(checkout.name + ".lake-between-rounds")
+        groups.append(
+            (
+                [checkout, parked],
+                [
+                    (checkout / ".lake/build", checkout.with_name(checkout.name + ".build" + IDLE_TRASH)),
+                    (parked / "build", checkout.with_name(checkout.name + ".parked-build" + IDLE_TRASH)),
+                ],
             )
+        )
+    stores = [path for path, _ in cache_roots(cfg) if path.name == "lake"]
+    groups.append((None, [(path, path.with_name(path.name + IDLE_TRASH)) for path in stores]))
+    return groups
+
+
+def below_low_water(path):
+    """Free space under the low-water mark: where admission's critical latch holds new rounds back
+    (`cache_storage.LOW` unscaled, 15% or at most 40 GiB)."""
+    from .cache_storage import LOW, headroom
+
+    while not path.exists():
+        path = path.parent
+    usage = shutil.disk_usage(path)
+    return usage.free < headroom(usage.total, LOW, scaled=False)
+
+
+def reclaim_idle_build_trees(configs, report, *, opened, dry=False, deadline=None):
+    """Below the low-water mark, delete the build trees and Lake stores of every worker with no
+    round running (`worker_build_trees`); returns the bytes freed. The pool's names alone free
+    nothing while an idle checkout links the same files (chungus2, 22 December 2026: 135 GiB of a
+    160 GiB pool was linked from idle checkouts, and a collection deleted 10,657 entries for 0
+    bytes), so this runs before pool collection, which then deletes entries only the pool links.
+
+    A worker is idle when no process has its `round.lock` open and this collector can take that
+    lock and its build-tree lock (stopping a between-rounds relink). A checkout any process uses
+    (a working directory or open file anywhere in it, or in its parked `.lake`) keeps its trees,
+    and then the worker's Lake store too. Both locks are held only to rename each tree aside: a
+    loop's next round waits for `round.lock` (`ROUND_LOCK_WAIT`) and then prepares a cold tree,
+    while the staged trees are deleted after the locks are released, within ``deadline``; a later
+    run finishes what is left. Only the free space of a tree's own filesystem decides. The cost is
+    a rehydrated or rebuilt tree at each such worker's next round. Linux only: the build-tree lock
+    and the worker's home layout are only certain there."""
+    if opened is None or sys.platform != "linux":
+        return 0  # without open-file observations, no tree can be judged unused
+    from .background_relink import paused
+
+    references, mounts, freed, workers = ProcessReferences(), mount_points(), 0, []
+    if mounts is None:
+        return 0
+    # A path two configurations claim (roots sharing a data directory) has no single owner whose
+    # locks would make it safe: leave it.
+    claims = {}
+    for cfg in configs:
+        for _, trees in worker_build_trees(cfg):
+            for tree, _ in trees:
+                key = os.path.realpath(tree)
+                claims[key] = claims.get(key, 0) + 1
+
+    def mounted(path):
+        target = canonical_candidate(path)
+        return path.is_mount() or any(point == target or point.is_relative_to(target) for point in mounts)
+
+    def drain(trash):
+        nonlocal freed
+        if mounted(trash):
+            note(report, "protected", f"{trash}: mounted")
+            return
+        before = free_bytes(trash.parent)
+        if not dry and not _drain(trash, deadline):
+            report.setdefault("deferred", []).append("idle-build-trees")
+        freed += max(0, free_bytes(trash.parent) - before)
+
+    for cfg in configs:
+        try:
+            if not cfg.state.is_dir() or cfg.state.is_symlink():
+                continue
+            groups = worker_build_trees(cfg)
+            # A deletion an earlier run left behind is disposable and used by nothing.
+            for _, trees in groups:
+                for _, trash in trees:
+                    if trash.is_dir() and not trash.is_symlink() and not past(deadline):
+                        drain(trash)
+            groups = [
+                (checkouts, [(tree, trash) for tree, trash in trees if tree.is_dir() and not tree.is_symlink()])
+                for checkouts, trees in groups
+            ]
+            groups = [
+                (
+                    checkouts,
+                    [
+                        (tree, trash)
+                        for tree, trash in trees
+                        if not (trash.exists() or trash.is_symlink())
+                        and claims.get(os.path.realpath(tree), 0) == 1
+                        and below_low_water(tree)
+                    ],
+                )
+                for checkouts, trees in groups
+            ]
+            if not any(trees for _, trees in groups):
+                continue
+            if past(deadline):
+                report.setdefault("deferred", []).append("idle-build-trees")
+                break
+            round_lock = cfg.state / "round.lock"
+            with contextlib.suppress(FileNotFoundError):
+                info = round_lock.stat()
+                if (info.st_dev, info.st_ino) in opened:
+                    note(report, "protected", f"{cfg.state}: a round is running")
+                    continue
+            renamed = []
+            with locked(round_lock, dry=dry), contextlib.nullcontext(True) if dry else paused(cfg.state) as idle:
+                if not idle:
+                    note(report, "protected", f"{cfg.state}: a between-rounds relink holds the build tree")
+                    continue
+                locked_at, used = time.monotonic(), False
+                for checkouts, trees in groups:
+                    if checkouts is None:
+                        users = ["a checkout of this worker is in use"] if used else []
+                    else:
+                        users = [
+                            user
+                            for path in checkouts
+                            if path.exists()
+                            for user in references.users(path, after=locked_at)
+                        ]
+                        used = used or bool(users)
+                    for tree, trash in trees:
+                        users = users or references.users(tree, after=locked_at)
+                        used = used or bool(users)
+                        if users or mounted(tree):
+                            note(report, "protected", f"{tree}: in use" if users else f"{tree}: mounted")
+                            continue
+                        if not dry:
+                            tree.rename(trash)
+                            fd = os.open(trash.parent, os.O_RDONLY | os.O_DIRECTORY)
+                            try:
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                        renamed.append(trash)
+                        note(report, "removed", str(tree))
+            for trash in renamed:
+                drain(trash)
+            if renamed:
+                workers.append(str(cfg.state))
+        except BlockingIOError:
+            note(report, "protected", f"{cfg.state}: a round is running")
         except OSError as error:
-            note(report, "errors", str(error))
-    return report
+            note(report, "errors", f"{cfg.wid}: {error}")
+    if "deferred" in report:
+        report["deferred"] = list(dict.fromkeys(report["deferred"]))
+    if workers or freed:
+        report["idle_build_trees"] = dict(workers=workers, freed_bytes=freed)
+    return freed
 
 
 def worker_configs():
@@ -619,9 +1142,10 @@ def remaining(deadline, cap):
     return cap if deadline is None else max(0.0, min(cap, deadline - time.monotonic()))
 
 
-def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_configs=None, deadline=None):
+def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_configs=None, deadline=None, trim=None):
     """``deadline`` (time.monotonic()) bounds the whole sweep: each phase checks it before
-    starting and the remaining phases are reported as deferred to the next run."""
+    starting and the remaining phases are reported as deferred to the next run.
+    ``trim`` (a `ReviewTrim`) lets one command share its review trimming allowance across roots."""
     from . import activity, shared_mathlib
 
     now = time.time() if now is None else now
@@ -652,6 +1176,7 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
                     now=now,
                     opened=opened,
                     deadline=shared_deadline,
+                    run_deadline=deadline,
                 )
                 merge_report(report, storage)
                 report.update(
@@ -675,10 +1200,13 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
             except (OSError, ValueError) as error:
                 note(report, "errors", f"shared cache cleanup: {error}")
 
+    # Before the per-worker phases, so one process inventory serves every worker's review scratch.
+    if diagnostics_only or trim is None:
+        trim = ReviewTrim(0 if diagnostics_only else abandoned_review_limit())
+    collect_review_scratches(configs, report, dry=dry, deadline=deadline, trim=trim)
     for cfg in configs:
         if defer(f"worker {cfg.wid}"):
             continue
-        collect_review_scratch(cfg, report, dry=dry)
         try:
             if not safe(cfg.state, cfg.state.parent):
                 continue
@@ -798,7 +1326,10 @@ FALLBACK_INTERVAL = 3600  # the installed timer's cadence
 TIMER_SECONDS = 2400  # an installed timer run's deletion budget, inside its hour
 TIMER_TIMEOUT = 3300  # systemd stops a run that has not finished by then
 FALLBACK_RETRY = 300  # after a start that never reported back
-FALLBACK_SECONDS = 900  # one fallback run's budget; durable cursors resume the rest next hour
+# One fallback run's budget, the timer's: a full inventory that missed its deadline may use the
+# whole run, and on a loaded 96-core host the walk takes about 17 minutes (58M names), more than a
+# 15-minute run allows. Runs without a walk end within minutes; durable cursors resume the rest.
+FALLBACK_SECONDS = TIMER_SECONDS
 FALLBACK_LOG_BYTES = 1024**2
 # The installed timer's environment: project selection and shared roots, nothing worker-specific.
 COLLECTOR_ENV = frozenset(
@@ -813,10 +1344,14 @@ COLLECTOR_ENV = frozenset(
         "TAUCETI_SHARED_REPOSITORIES_DIR",
         "TAUCETI_GITHUB_SHARED_DIR",
         "TAUCETI_WORKERS_STATE_DIR",
+        "TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN",
         "XDG_STATE_HOME",
         "PATH",
         "TAUCETI_BUILD_CACHE_ROOT",
         "TAUCETI_CACHE_MAX_GIB",
+        "TAUCETI_CACHE_FREE_FLOOR_GIB",
+        "TAUCETI_CACHE_INVENTORY_HOURS",
+        "TAUCETI_CACHE_CAP_INVENTORY_HOURS",
     }
 )
 # Beyond the timer's set: what a user session supplies to a systemd unit implicitly.
@@ -829,12 +1364,95 @@ def _covered_root():
 
 def _stamp(value):
     """A recorded time, or 0 when missing, malformed, non-finite or in the future."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    # Compare before math.isfinite, which overflows on integers too large for a float.
+    if isinstance(value, float) and not math.isfinite(value):
         return 0
     return value if 0 <= value <= time.time() + 60 else 0
 
 
-def request_cleanup(*, fallback=False):
+# Starts of the installed collector service a request may trigger: every round start asks, which on
+# a host with dozens of workers would otherwise run the collector back to back.
+ROUND_REQUEST_SPACING = 1200
+PRESSURE_REQUEST_SPACING = 300  # low disk headroom (cache_storage.admit)
+
+
+# Installations sharing an activity directory (on a Fleet host, the Fleet worker manager's root and
+# a separate `tauceti workers` manager's root) record their data roots here, and the installed
+# collector unit collects every recorded root, whichever manager wrote the unit last. Before, the
+# unit covered only that manager's root, and the other's round-start fallback kept finding the
+# unit's run holding cleanup.lock (chungus2, 22 December 2026: worker2's 36 GiB Lake store, under
+# ~/TauCetiWorker, was never collected while free space fell to 18 GiB).
+CLEANUP_ROOTS = "cleanup-roots.json"
+ROOT_REGISTRATION_REFRESH = 6 * 3600  # a round start rewrites its root's stamp at most this often
+ROOT_REGISTRATION_LIFETIME = 30 * 86400  # a root no round has started in for this long is dropped
+# A fallback run that finds another collector running waits for it, then collects its own root,
+# rather than exit: the unit's run can take most of an hour, and the root would go uncollected.
+FALLBACK_LOCK_WAIT = TIMER_TIMEOUT
+FALLBACK_LOCK_POLL = 30
+
+
+def register_root(directory=None):
+    """Record this installation's data root for the installed collector (``CLEANUP_ROOTS``)."""
+    from .activity import root
+
+    if not legacy_project():
+        return  # a project's collector covers its own state only
+    directory = root() if directory is None else directory
+    path, covered, now = directory / CLEANUP_ROOTS, _covered_root(), time.time()
+    rows = read_json(path).get("roots")
+    if isinstance(rows, dict) and now - _stamp(rows.get(covered)) < ROOT_REGISTRATION_REFRESH:
+        return
+    with locked(directory / "cleanup-roots.lock"):
+        rows = read_json(path).get("roots")
+        rows = {
+            key: value
+            for key, value in (rows.items() if isinstance(rows, dict) else ())
+            if isinstance(key, str) and now - _stamp(value) < ROOT_REGISTRATION_LIFETIME
+        }
+        rows[covered] = now
+        atomic_json(path, dict(roots=rows))
+
+
+def _unit_digest():
+    """The installed unit file's digest. There is one unit per user: an installation using another
+    activity directory may have rewritten it since this directory's record, so the record vouches
+    for the registry only while the unit is still the one it describes."""
+    import hashlib
+
+    from .worker_manager import _service_path
+
+    try:
+        return hashlib.sha256((_service_path().parent / "tauceti-cleanup.service").read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def registered_roots():
+    """Recorded data roots (``register_root``) that are still this user's, resolved."""
+    from .activity import root
+
+    rows = read_json(root() / CLEANUP_ROOTS).get("roots")
+    now, found = time.time(), []
+    for value, seen in rows.items() if isinstance(rows, dict) else ():
+        if not isinstance(value, str) or now - _stamp(seen) >= ROOT_REGISTRATION_LIFETIME:
+            continue
+        path = Path(value)
+        try:
+            if not path.is_absolute() or path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.getuid():
+                continue
+            # Its parts may be links (Fleet's migration links them): each must lead to this user's
+            # own directory, or the collector would delete inside someone else's data.
+            parts = [path / part for part in DATA_PARTS if (path / part).exists()]
+            if all(part.is_dir() and part.resolve().stat().st_uid == os.getuid() for part in parts):
+                found.append(path.resolve())
+        except OSError:
+            continue
+    return found
+
+
+def request_cleanup(*, fallback=False, spacing=PRESSURE_REQUEST_SPACING):
     """Ask the collector to run asynchronously, without a disk scan.
 
     Most installations have no collector service (macOS, Docker, one-off rounds, Linux without
@@ -844,19 +1462,27 @@ def request_cleanup(*, fallback=False):
 
     directory = root()
     try:
+        with contextlib.suppress(OSError, BlockingIOError):
+            register_root(directory)
         service = read_json(directory / "cleanup-service.json")
         if not service.get("installed"):
             if fallback:
                 _fallback_collector(directory)
             return  # Do not invoke a global unit for an uninstalled/isolated project.
-        if fallback and service.get("root") != _covered_root():
-            # The unit runs for whichever installation installed it; also cover this one.
+        covered = service.get("root") == _covered_root() or (
+            legacy_project()
+            and service.get("registered_roots")
+            and service.get("unit") == _unit_digest()
+            and _covered_root() in map(str, registered_roots())
+        )
+        if fallback and not covered:
+            # A unit from before the root registry covers only the installation that wrote it.
             _fallback_collector(directory)
         with locked(directory / "cleanup-request.lock"):
             marker = directory / "cleanup-request.json"
             previous = read_json(marker)
             now = time.time()
-            start = now - previous.get("started_at", previous.get("at", 0)) >= 300
+            start = now - previous.get("started_at", previous.get("at", 0)) >= spacing
             atomic_json(
                 marker, dict(at=now, started_at=now if start else previous.get("started_at", previous.get("at", 0)))
             )
@@ -900,6 +1526,11 @@ def _fallback_collector(directory):
     if os.environ.get("TAUCETI_BACKGROUND_CLEANUP", "").lower() == "off":
         return
     marker = _fallback_marker(directory)
+    try:
+        with locked(_fallback_lease(marker)):
+            pass
+    except BlockingIOError:
+        return  # this root's fallback is still waiting or running
     with locked(directory / "cleanup-request.lock"):
         now = time.time()
         row = read_json(marker)
@@ -932,11 +1563,16 @@ def _fallback_collector(directory):
     threading.Thread(target=child.wait, name="cleanup-fallback-reaper", daemon=True).start()
 
 
+def _fallback_lease(marker):
+    """Held by a fallback collector for its whole life, waiting included."""
+    return Path(marker).with_suffix(".lock")
+
+
 def report_fallback(marker, report):
     """Called by the collector a fallback started, once its run finished."""
     if marker is None:
         return
-    row = read_json(marker)
+    row = {key: value for key, value in read_json(marker).items() if key not in ("blocked_at", "gave_up_at")}
     errors = len(report.get("errors", [])) if isinstance(report, dict) else 0
     atomic_json(marker, {**row, "completed_at": time.time(), "errors": errors})
 
@@ -971,6 +1607,7 @@ def run(*, dry=False, diagnostics_only=False, deadline=None):
         report = sweep(dry=dry, diagnostics_only=diagnostics_only, deadline=deadline)
         if not diagnostics_only:
             retire_roots(report, dry=dry, deadline=deadline)
+            sweep_legacy_check_scratch(report, dry=dry, deadline=deadline)
         report["free_before_bytes"] = before
         if not dry and not diagnostics_only:
             report["free_bytes"] = free_bytes(worker_state_root())
@@ -1020,8 +1657,13 @@ def install_timer():
             raise Die(f"cleanup timer installation failed: {detail or error}") from None
     from .activity import root
 
-    # Record which installation the unit collects for; others keep their fallback.
-    atomic_json(root() / "cleanup-service.json", dict(installed=True, root=_covered_root()))
+    # Record which installation wrote the unit. It also collects every registered root, so other
+    # installations sharing this activity directory need no fallback.
+    register_root()
+    atomic_json(
+        root() / "cleanup-service.json",
+        dict(installed=True, root=_covered_root(), registered_roots=legacy_project(), unit=_unit_digest()),
+    )
 
 
 def data_roots():
@@ -1032,6 +1674,7 @@ def data_roots():
     roots = {selected}
     if not legacy_project():
         return [selected]
+    roots.update(path for path in registered_roots() if any((path / name).is_dir() for name in ("state", "checkouts")))
     fleet = Config.resolve().home / ".local/share/tauceti-fleet"
     registry = read_json(fleet / "worker-data/roots.json").get("roots", {})
     candidates = list(registry.values()) if isinstance(registry, dict) else []
@@ -1126,6 +1769,11 @@ def retired_roots():
     candidates = set(data_roots()[1:]) if legacy_project() else set()
     if INSTALLED:
         candidates.add(HERE.resolve())
+    # A registered root is another live installation's, not a retired one, and so is any root
+    # sharing one of its data parts (a link either way).
+    registered = set(registered_roots())
+    live = set().union(*(_data_parts(path) for path in registered)) if registered else set()
+    candidates = {root for root in candidates if root.resolve() not in registered and not _data_parts(root) & live}
     shared = _data_parts(selected)
     return sorted(
         root
@@ -1276,7 +1924,7 @@ def _mac_process(psutil, process, uid):
             read()
         except psutil.NoSuchProcess:
             return None
-        except psutil.AccessDenied:
+        except (psutil.AccessDenied, RuntimeError):  # macOS proc_pidinfo failures are RuntimeError
             denied = True
     if denied:
         try:
@@ -1542,6 +2190,74 @@ def retire_roots(report, *, dry=False, deadline=None):
             note(report, "errors", f"{root}: {error}")
 
 
+# Scratch trees TauCetiTools' local checks and script wrapper made in the temporary directory before
+# their names recorded an owner (TauCetiTools before 22 Dec 2026): `tempfile.mkdtemp` names, whose
+# cleanup a SIGTERM or SIGKILL skipped. TauCetiTools' own sweep keeps to owner-named trees, so
+# nothing else removes these. `tauceti-imports-` is left out: a long-lived process keeps one for
+# its whole life.
+LEGACY_CHECK_SCRATCH = re.compile(
+    r"(?:local-checks|local-dot-notation|local-guard-index|local-shims|tauceti-scripts)-[a-z0-9_]{8}"
+    r"(?:\.retention-deleting)?"
+)
+# A check runs for hours at most; the usual three-day lifetime leaves a stalled one alone.
+LEGACY_CHECK_SCRATCH_AGE = LIFETIME
+
+
+def check_scratch_root():
+    """The temporary directory the checks used; tests point `TAUCETI_CHECK_SCRATCH_DIR` elsewhere."""
+    return Path(os.environ.get("TAUCETI_CHECK_SCRATCH_DIR") or tempfile.gettempdir())
+
+
+def sweep_legacy_check_scratch(report, *, dry=False, deadline=None, now=None):
+    """Remove this user's owner-less check scratch trees untouched for three days, oldest first.
+
+    A `.retention-deleting` tree is this collector's own interrupted removal: its age restarted
+    when the removal began, so it is finished whatever its age."""
+    from .live_use import process_references, referenced_users
+
+    if past(deadline):
+        return
+    now = time.time() if now is None else now
+    root = check_scratch_root()
+    try:
+        try:
+            info = root.stat()
+        except FileNotFoundError:
+            return
+        # Only where no other user can swap an entry between these checks and the removal.
+        ours = info.st_uid == os.getuid()
+        if not (
+            (info.st_mode & stat.S_ISVTX and info.st_uid in (0, os.getuid())) or (ours and not info.st_mode & 0o022)
+        ):
+            return
+        candidates = []
+        with os.scandir(root) as scan:
+            for entry in scan:
+                if not LEGACY_CHECK_SCRATCH.fullmatch(entry.name):
+                    continue
+                with contextlib.suppress(FileNotFoundError):
+                    item = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(item.st_mode) and item.st_uid == os.getuid():
+                        staged = entry.name.endswith(".retention-deleting")
+                        if staged or now - item.st_mtime >= LEGACY_CHECK_SCRATCH_AGE:
+                            candidates.append((item.st_mtime, root / entry.name))
+    except OSError as error:
+        note(report, "errors", f"{root}: {error}")
+        return
+    if not candidates:
+        return
+    references = process_references()
+    mounts = mount_points()
+    for _, path in sorted(candidates):
+        if past(deadline):
+            note(report, "protected", f"{root}: legacy check scratch continues next run")
+            return
+        if referenced_users(path, references):
+            note(report, "protected", str(path))
+            continue
+        remove(path, root, report, dry=dry, check_users=False, mounts=mounts)
+
+
 def run_all(*, dry=False, deadline=None):
     """One collector covers current and retired roots, with fair deletion slices."""
     from .activity import pin_root, root
@@ -1558,16 +2274,25 @@ def run_all(*, dry=False, deadline=None):
             retire_roots(report, dry=dry, deadline=deadline)
             paths = data_roots()
             for path in sorted(paths):
-                roots.enter_context(root_lock(path / "state", dry=dry))
+                try:
+                    roots.enter_context(root_lock(path / "state", dry=dry))
+                except BlockingIOError:
+                    if path == paths[0]:
+                        raise
+                    # Another collector (another activity directory's) is collecting it now: the
+                    # other roots still get this run.
+                    note(report, "protected", f"{path}: another collector holds its state lock")
+                    paths = [other for other in paths if other != path]
             configs = []
             for path in paths:
                 os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(path)
                 configs.extend(worker_configs())
             initial = {path: dict(free_before_bytes=free_bytes(path)) for path in paths}
+            trim = ReviewTrim(abandoned_review_limit())
             for index, path in enumerate(paths):
                 os.environ["TAUCETI_LEGACY_DATA_ROOT"] = str(path)
                 try:
-                    result = sweep(dry=dry, shared=index == 0, shared_configs=configs, deadline=deadline)
+                    result = sweep(dry=dry, shared=index == 0, shared_configs=configs, deadline=deadline, trim=trim)
                 except Exception as error:
                     result = fresh_report()
                     note(result, "errors", str(error))
@@ -1580,11 +2305,16 @@ def run_all(*, dry=False, deadline=None):
                 except (OSError, ValueError, TypeError) as error:
                     note(result, "errors", f"free-space report: {error}")
                 merge_report(report, result)
+                if result.get("abandoned_review_work"):
+                    report["abandoned_review_work"] = (
+                        report.get("abandoned_review_work", 0) + result["abandoned_review_work"]
+                    )
         finally:
             if previous is None:
                 os.environ.pop("TAUCETI_LEGACY_DATA_ROOT", None)
             else:
                 os.environ["TAUCETI_LEGACY_DATA_ROOT"] = previous
+        sweep_legacy_check_scratch(report, dry=dry, deadline=deadline)
         report["free_bytes"] = free_bytes(worker_state_root())
         if not dry:
             atomic_json(root() / "cleanup.json", report)
@@ -1596,11 +2326,44 @@ def cmd_cleanup(args):
         install_timer()
         return 0
     seconds = getattr(args, "max_seconds", None)
-    deadline = time.monotonic() + seconds if seconds else None
-    try:
-        report = (run_all if args.all_data_roots else run)(dry=args.dry_run, deadline=deadline)
-    except BlockingIOError:
-        raise Die("cleanup is already running") from None
+    marker = getattr(args, "fallback_marker", None)
+    lease = contextlib.ExitStack()
+    if marker is not None and not args.dry_run:
+        try:
+            lease.enter_context(locked(_fallback_lease(marker)))
+        except BlockingIOError:
+            log(f"cleanup: another fallback collector for {_covered_root()} is waiting or running")
+            return 0
+    with lease:
+        return _cleanup(args, seconds, marker)
+
+
+def _cleanup(args, seconds, marker):
+    waited, started = time.monotonic(), time.time()
+    while True:
+        deadline = time.monotonic() + seconds if seconds else None
+        try:
+            report = (run_all if args.all_data_roots else run)(dry=args.dry_run, deadline=deadline)
+            break
+        except BlockingIOError:
+            if marker is None or args.dry_run:
+                raise Die("cleanup is already running") from None
+            # A fallback waits for the running collector, keeping its marker's attempt fresh so no
+            # second fallback starts meanwhile, then collects its own root.
+            row = read_json(marker)
+            blocked = dict(row, attempted_at=time.time(), blocked_at=time.time(), root=_covered_root())
+            if time.monotonic() - waited >= FALLBACK_LOCK_WAIT:
+                atomic_json(marker, dict(blocked, gave_up_at=time.time()))
+                raise Die(
+                    f"cleanup is already running; {_covered_root()} not collected after waiting "
+                    f"{FALLBACK_LOCK_WAIT}s, retried by the next round start"
+                ) from None
+            if "blocked_at" not in row:
+                log(f"cleanup: another collector is running; waiting to collect {_covered_root()}")
+            atomic_json(marker, blocked)
+            time.sleep(FALLBACK_LOCK_POLL)
+            if _stamp(read_json(marker).get("completed_at")) > started:
+                return 0  # a collector covering this root finished meanwhile
     if not args.dry_run:
         report_fallback(getattr(args, "fallback_marker", None), report)
     print(json.dumps(report, indent=2))

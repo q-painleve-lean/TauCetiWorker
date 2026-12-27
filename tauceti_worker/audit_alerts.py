@@ -19,10 +19,15 @@ from .config import log
 from .constants import TAUCETI
 from .paths import ensure_ssl_cert_file
 
+# Every message the bot posts (security audit, queue escalations and progress alerts, stuck heads)
+# opens with this, so the operator can tell an automated alert from a person at a glance.
+PREFIX = ":robot: Claude says: "
+
 
 def request(config: dict, method: str, params: dict, *, require_recipient: bool = True) -> dict:
     """One Zulip messages API call as the configured bot. `require_recipient` False is for a caller
-    that posts to a stream topic, which names no user (the queue's progress alerts)."""
+    that posts to a stream topic, which names no user (the queue's progress alerts). A posted
+    message's content gets `PREFIX` unless it already has it."""
     site = config["site"].rstrip("/")
     url = urllib.parse.urlsplit(site)
     if (
@@ -37,6 +42,8 @@ def request(config: dict, method: str, params: dict, *, require_recipient: bool 
         raise ValueError("Zulip site must be an HTTPS origin")
     if require_recipient and (type(config.get("recipient_id")) is not int or config["recipient_id"] <= 0):
         raise ValueError("Zulip recipient must be a positive user ID")
+    if method == "POST" and isinstance(params.get("content"), str) and not params["content"].startswith(PREFIX):
+        params = {**params, "content": PREFIX + params["content"]}
     encoded = urllib.parse.urlencode(params).encode()
     endpoint = site + "/api/v1/messages"
     auth = base64.b64encode(f"{config['email']}:{config['api_key']}".encode()).decode()
@@ -92,7 +99,8 @@ def save(path: Path, value: dict) -> None:
 def report(work: Path, block: dict) -> dict:
     """The alert for a block, from the outcome its writer classified; never a second reading of evidence.
 
-    `outcome` is `finding` (with its bound `verdict`), `unreadable` or `not-judged`. Blocks written
+    `outcome` is `finding` (with its bound `verdict`), `unreadable`, `uninspectable` (no inspection
+    input can be built for the commit, for example an executable library file) or `not-judged`. Blocks written
     before blocks carried their outcome fall back to the latest ledger verdict for the same range."""
     outcome, verdict = block.get("outcome"), block.get("verdict")
     if outcome is None:
@@ -114,6 +122,8 @@ def report(work: Path, block: dict) -> dict:
         details = verdict.get("findings") or [block.get("reason", "Unexplained finding")]
     elif outcome == "unreadable":
         kind, details = "Unreadable evidence", [block.get("reason", "Unreadable audit evidence")]
+    elif outcome == "uninspectable":
+        kind, details = "Uninspectable commit", [block.get("reason", "No inspection input can be built")]
     else:
         kind, details = "Operational stall", [block.get("reason", "Unknown audit failure")]
     return {"kind": kind, "from_sha": block.get("from_sha"), "to_sha": block.get("to_sha"), "details": details}
@@ -128,13 +138,22 @@ def content(value: dict, work: Path, marker: str) -> str:
         if old and target
         else f"https://github.com/{TAUCETI}/commits/main"
     )
-    attention = (
-        "**Human review required:** the inspection's evidence cannot be read, so it does not establish "
-        "that no source concern was recorded. The range will not be inspected again automatically."
-        if value["kind"] == "Unreadable evidence"
-        else "**Human review required:** the inspection recorded a source concern or unresolved "
-        "code-safety uncertainty. Automatic recovery will not discard this judgment."
-    )
+    if value["kind"] == "Unreadable evidence":
+        attention = (
+            "**Human review required:** the inspection's evidence cannot be read, so it does not establish "
+            "that no source concern was recorded. The range will not be inspected again automatically."
+        )
+    elif value["kind"] == "Uninspectable commit":
+        attention = (
+            "**Human review required:** the audit cannot build an inspection input for this commit "
+            "(reason below), so no reviewer can judge it. The cursor stays at its parent until a human "
+            "attests it."
+        )
+    else:
+        attention = (
+            "**Human review required:** the inspection recorded a source concern or unresolved "
+            "code-safety uncertainty. Automatic recovery will not discard this judgment."
+        )
     return (
         f"**Tau Ceti security audit — {value['kind']}**\n\n"
         f"{attention}\n\nInspection: {location}\n\n```text\n{detail}\n```\n\n"

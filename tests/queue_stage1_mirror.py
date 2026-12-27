@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Real-Git main mirror leases, divergence refusal and lost-response recovery."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import subprocess
 import sys
 import unittest
@@ -27,7 +30,9 @@ class Mirror(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         with f.operator().session() as operator:
             prepared = operator.prepare(1, f.head)
-            operator.source.retain_candidate(operator.ledger.load(prepared["attempt_id"]))
+            frozen = operator.ledger.load(prepared["attempt_id"])
+            operator.ledger.restore_membership(frozen)
+            operator.source.retain_candidate(frozen)
         self.tip = prepared["request"]["candidate"]["head"]
         fixtures.git(f.remote, "update-ref", "refs/heads/main", self.tip, f.base)
         self.destination = f.root / "github.git"

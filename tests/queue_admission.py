@@ -1,5 +1,8 @@
 """Primary intake with real controller/SQLite/git: safe decisions, fairness and crash recovery."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import sys
 import tempfile
@@ -15,6 +18,7 @@ from tauceti_queue.admission import AdmissionPolicy, AdmissionPoller, policy
 from tauceti_queue.fakes import make_controller, reopen_controller
 from tauceti_queue.github_adapter import GitHubClient, RateLimited, RequestDeferred
 from tauceti_queue.ports import GitHubUnavailable, Status
+from tauceti_queue.signers import Signers
 
 REPO = "TauCetiProject/TauCeti"
 
@@ -25,7 +29,9 @@ class AdmissionTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.controller, self.github, self.repo, self.clock = make_controller(self.tmp.name)
         self.addCleanup(lambda: self.controller.store.close())
-        self.config = AdmissionPolicy(rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[])
+        self.config = AdmissionPolicy(
+            rubrics=["correctness", "reuse"], prefix="TauCeti/", allow_files=[], signers=Signers.unchecked()
+        )
         self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
 
     def review(self, number=1, *, state="green", round=1, comment=10, rubrics=None):
@@ -79,7 +85,9 @@ class AdmissionTests(unittest.TestCase):
         patcher = mock.patch.object(policy, "with_phased_rubrics", with_phased_rubrics, create=True)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.config = AdmissionPolicy(rubrics=self.config.rubrics, prefix="TauCeti/", allow_files=[], repository=REPO)
+        self.config = AdmissionPolicy(
+            rubrics=self.config.rubrics, prefix="TauCeti/", allow_files=[], repository=REPO, signers=Signers.unchecked()
+        )
         self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
 
     def test_a_rubric_being_phased_in_is_required_only_of_prs_above_its_cutoff(self):
@@ -99,9 +107,11 @@ class AdmissionTests(unittest.TestCase):
 
     def test_only_a_named_repository_with_a_pinned_table_takes_a_phased_rubric(self):
         base = self.config.rubrics
-        unnamed = AdmissionPolicy(rubrics=base, prefix="TauCeti/", allow_files=[])
+        unnamed = AdmissionPolicy(rubrics=base, prefix="TauCeti/", allow_files=[], signers=Signers.unchecked())
         with mock.patch.object(policy, "with_phased_rubrics", None, create=True):
-            named = AdmissionPolicy(rubrics=base, prefix="TauCeti/", allow_files=[], repository=REPO)
+            named = AdmissionPolicy(
+                rubrics=base, prefix="TauCeti/", allow_files=[], repository=REPO, signers=Signers.unchecked()
+            )
             self.assertEqual(named.rubrics_for(9), base, "a pin that predates the table")
         self.phase_in(1)
         self.assertEqual(self.config.rubrics_for(1), base)
@@ -114,19 +124,92 @@ class AdmissionTests(unittest.TestCase):
         table = getattr(policy, "PHASED_RUBRICS", None)
         if table is None:
             self.skipTest("the pinned review policy predates the phase-in table")
-        named = AdmissionPolicy(rubrics=self.config.rubrics, prefix="TauCeti/", allow_files=[], repository=REPO)
+        named = AdmissionPolicy(
+            rubrics=self.config.rubrics, prefix="TauCeti/", allow_files=[], repository=REPO, signers=Signers.unchecked()
+        )
         with mock.patch.dict(table, {"quality-pass": {REPO: 100}}):
             self.assertEqual(named.rubrics_for(100), self.config.rubrics)
             self.assertEqual(named.rubrics_for(101), (*self.config.rubrics, "quality-pass"))
         with mock.patch.dict(table, {"quality-pass": {REPO: None}}):
             self.assertEqual(named.rubrics_for(101), self.config.rubrics)
 
+    def signed(self, *signers):
+        self.config = AdmissionPolicy(
+            rubrics=["correctness", "reuse"],
+            prefix="TauCeti/",
+            allow_files=[],
+            signers=Signers(lambda: signers, label="test", clock=self.clock),
+        )
+        self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
+
+    def post_as(self, number, login, **review):
+        self.review(number, **review)
+        board = self.github.review_comments[number][0]
+        board["user"] = {"login": login}
+        return board
+
+    def test_only_a_signer_board_admits(self):
+        self.signed("Reviewer")
+        self.ready()
+        self.post_as(1, "outsider")
+        self.assertEqual(self.intake.run_once()["approved"], 0)
+        self.post_as(1, "reviewer")
+        self.intake.invalidate(1)
+        self.assertEqual(self.intake.run_once()["approved"], 1)
+
+    def test_an_outsider_board_cannot_supersede_a_signer_one(self):
+        self.signed("reviewer")
+        self.ready()
+        blocking = self.post_as(1, "reviewer", state="blocking_request", comment=10)
+        green = self.post_as(1, "outsider", comment=11)
+        self.github.review_comments[1] = [blocking, green]
+        self.assertEqual(self.intake.run_once()["approved"], 0)
+        self.assertIn("not all-green", json.loads(self.intake.state.get(1)["decision"])["reason"])
+
+    def test_an_outsider_board_from_before_the_rule_began_still_admits(self):
+        self.signed("reviewer", "since:1796083200")  # 2026-12-01T00:00:00Z
+        self.ready()
+        board = self.post_as(1, "outsider")
+        board["updated_at"] = "2026-12-01T00:00:00Z"
+        self.assertEqual(self.intake.run_once()["approved"], 0)
+        board["updated_at"] = "2026-11-30T23:59:59Z"
+        self.intake.invalidate(1)
+        self.assertEqual(self.intake.run_once()["approved"], 1)
+
+    def test_only_a_membership_change_re_evaluates_after_a_restart(self):
+        self.signed("reviewer")
+        self.ready()
+        self.post_as(1, "reviewer")
+        self.assertEqual(self.intake.run_once()["approved"], 1)
+        self.clock.advance(1000)
+        self.signed("Reviewer")  # a restart: a new listing of the same team
+        self.assertEqual(self.intake.run_once()["evaluated"], 0)
+        self.clock.advance(1000)
+        self.signed("reviewer", "newcomer")
+        self.assertEqual(self.intake.run_once()["evaluated"], 1)
+
+    def test_an_unavailable_signer_listing_leaves_the_pr_pending(self):
+        def down():
+            raise RuntimeError("404")
+
+        self.config = AdmissionPolicy(
+            rubrics=["correctness", "reuse"],
+            prefix="TauCeti/",
+            allow_files=[],
+            signers=Signers(down, label="test", clock=self.clock),
+        )
+        self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
+        self.ready()
+        summary = self.intake.run_once()
+        self.assertEqual(summary["approved"], 0)
+        self.assertGreaterEqual(summary["deferred"], 1)
+        self.assertEqual(self.controller.inputs(), [])
+
     def test_persistent_self_tested_enters_staging_without_any_ci_receipt(self):
         head = self.ready()
         del self.github.statuses[(head, "build")]
         del self.github.statuses[(head, "scope")]
         self.github.labels[1].add("self-tested")
-        self.github.self_tested_members = {self.github.fetch_pr(REPO, 1).author_login}
         self.assertEqual(self.intake.run_once()["approved"], 1)
         self.controller.tick()
         self.assertEqual(self.controller.inputs()[0]["state"], "inserted")
@@ -137,7 +220,6 @@ class AdmissionTests(unittest.TestCase):
         head = self.github.create_pr(1, files)
         self.review(1)
         self.github.labels[1].add("self-tested")
-        self.github.self_tested_members = {self.github.fetch_pr(REPO, 1).author_login}
         return head
 
     def test_self_tested_heads_must_pass_the_pr_level_diff_guards(self):
@@ -211,6 +293,42 @@ class AdmissionTests(unittest.TestCase):
             self.assertTrue(exempt)
             self.assertEqual(diff_guard.violations(repo, base, head, large_refactor=exempt), ())
 
+    def test_diff_guards_reject_executable_lean_files(self):
+        # Main's security audit refuses library files whose mode is not 100644, so the shared guard
+        # admission, repair and staging run must stop an executable .lean file before it lands.
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", temp, "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            git("init", "--quiet")
+            (repo / "TauCeti").mkdir()
+            (repo / "TauCeti/A.lean").write_text("-- a\n")
+            git("add", "--all")
+            git("commit", "--quiet", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            (repo / "TauCeti/B.lean").write_text("-- b\n")
+            git("add", "--all")
+            # Set the bit in the index, which does not depend on the filesystem's core.fileMode.
+            git("update-index", "--chmod=+x", "TauCeti/A.lean", "TauCeti/B.lean")
+            git("commit", "--quiet", "-m", "executable")
+            head = git("rev-parse", "HEAD")
+            (violation,) = diff_guard.violations(repo, base, head)
+            self.assertIn("TauCeti/A.lean is executable (mode 100755)", violation)
+            self.assertIn("TauCeti/B.lean is executable (mode 100755)", violation)
+            self.assertEqual(diff_guard.violations(repo, base, head, large_refactor=True), (violation,))
+            git("update-index", "--chmod=-x", "TauCeti/A.lean", "TauCeti/B.lean")
+            git("commit", "--quiet", "-m", "clear the executable bit")
+            self.assertEqual(diff_guard.violations(repo, base, git("rev-parse", "HEAD")), ())
+
     def test_repair_reads_the_large_refactor_exemption_from_the_admitted_head(self):
         from tauceti_queue.controller import Controller
 
@@ -244,17 +362,40 @@ class AdmissionTests(unittest.TestCase):
             self.assertEqual(self.intake.run_once()["approved"], 1)
         measure.assert_not_called()
 
-    def test_untrusted_label_and_label_removal_cannot_bypass_ci(self):
+    def test_any_authors_label_stands_in_for_ci_until_removed(self):
         head = self.ready()
         del self.github.statuses[(head, "build")]
-        self.github.labels[1].add("self-tested")
         self.assertEqual(self.intake.run_once()["approved"], 0)
-        self.github.self_tested_members = {self.github.fetch_pr(REPO, 1).author_login}
+        self.github.labels[1].add("self-tested")
         self.event("pull_request", {"number": 1, "action": "labeled", "label": {"name": "self-tested"}})
         self.assertEqual(self.intake.run_once()["approved"], 1)
         generation = self.intake.state.get(1)["generation"]
         self.event("pull_request", {"number": 1, "action": "unlabeled", "label": {"name": "self-tested"}})
         self.assertEqual(self.intake.state.get(1)["generation"], generation + 1)
+
+    def test_a_self_tested_rule_change_re_evaluates_only_evidence_refusals_once(self):
+        for number, missing in ((1, "build"), (3, "scope")):
+            head = self.ready(number)
+            del self.github.statuses[(head, missing)]
+            self.github.labels[number].add("self-tested")
+        self.ready(2)
+        unlabelled = self.ready(4)
+        del self.github.statuses[(unlabelled, "build")]
+        with mock.patch("tauceti_tools.self_tested.accepted", return_value=False):  # the old team rule
+            self.assertEqual(self.intake.run_once()["approved"], 1)
+        reasons = {n: json.loads(self.intake.state.get(n)["decision"])["reason"] for n in (1, 3, 4)}
+        self.assertTrue(reasons[1].startswith("build is not green"), reasons)
+        self.assertTrue(reasons[3].startswith("trusted CI scope status is not green"), reasons)
+        # A database from before the current self-tested rules.
+        self.controller.store.execute("DELETE FROM settings WHERE key LIKE 'state:self_tested_policy:%'")
+        approved = self.intake.state.get(2)["generation"]
+        self.restart()
+        self.assertEqual(self.intake.state.get(2)["generation"], approved, "an admitted head is not re-read")
+        self.assertEqual(self.intake.run_once()["approved"], 2)
+        self.assertEqual({row["number"] for row in self.controller.inputs()}, {1, 2, 3})
+        refused = self.intake.state.get(4)["generation"]
+        self.restart()
+        self.assertEqual(self.intake.state.get(4)["generation"], refused, "once per rule version")
 
     def test_primary_intake_uses_published_review_and_unchanged_inputs_cost_no_evaluation(self):
         self.ready()
@@ -306,7 +447,8 @@ class AdmissionTests(unittest.TestCase):
         self.intake.run_once()
         events = [
             {"action": action, "label": {"name": label}}
-            for label in ("hold", "dont-repair-in-queue", "needs-rebase")
+            # `on-hold` stops an automatic Mathlib bump (`bump_auto.HOLD_LABELS`).
+            for label in ("hold", "on-hold", "dont-repair-in-queue", "needs-rebase")
             for action in ("labeled", "unlabeled")
         ] + [
             {"action": "edited", "changes": {"body": {"from": "Old body"}}},
@@ -337,6 +479,7 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotEqual(
             self.intake._version(source), self.intake._version(source | {"labels": ["custom-no-repair"]})
         )
+        self.assertNotEqual(self.intake._version(source), self.intake._version(source | {"labels": ["on-hold"]}))
 
     def test_inference_outage_preserves_primary_intake_and_resumes_the_same_queue(self):
         for _ in range(self.controller.setting("inference_failure_threshold")):
@@ -368,6 +511,65 @@ class AdmissionTests(unittest.TestCase):
         self.intake.run_once()
         self.assertEqual(self.controller.inputs()[0]["state"], "cancelled")
         self.assertEqual(self.controller.inputs()[0]["reason"], "review-unsafe")
+
+    def withdrawn_comments(self):
+        rows = self.controller.store.rows("outbox", {"kind": "comment"})
+        return [json.loads(row["payload"]) for row in rows if "withdrawal:" in json.loads(row["payload"])["marker"]]
+
+    def test_a_withdrawn_human_approval_is_explained_once_per_head_when_enabled(self):
+        head = self.github.create_pr(1, {"TauCeti/P1.lean": "-- 1\n"})
+        self.review(rubrics=["correctness"])  # a scoreboard without the `reuse` row
+        self.ready_statuses(head)
+        self.controller.set_setting("withdrawal_comment_enabled", True, "test")
+        self.controller.approve(REPO, 1, head, "kim-em", evidence={"kind": "issue_comment"})
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        [comment] = self.withdrawn_comments()
+        self.assertEqual(comment["marker"], f"<!-- tauceti-queue withdrawal:{head} -->")
+        self.assertIn(f"withdrew the approval of `{head[:7]}`", comment["body"])
+        self.assertIn(f"https://github.com/{REPO}/pull/1#issuecomment-10", comment["body"])
+        self.assertIn("- Missing: `reuse`.", comment["body"])
+        self.assertNotIn("Not green", comment["body"])
+        # A second approval of the same head that is withdrawn again posts nothing new.
+        self.controller.approve(REPO, 1, head, "kim-em", evidence={"kind": "issue_comment"})
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        self.assertEqual(len(self.withdrawn_comments()), 1)
+
+    def test_a_withdrawal_names_the_rows_that_are_not_green(self):
+        head = self.ready()
+        self.review(state="blocking_request", rubrics=["correctness"])
+        self.controller.set_setting("withdrawal_comment_enabled", True, "test")
+        self.controller.approve(REPO, 1, head, "kim-em", evidence={"kind": "issue_comment"})
+        self.intake.run_once()
+        [comment] = self.withdrawn_comments()
+        self.assertIn("- Not green: `correctness` (blocking_request).", comment["body"])
+        self.assertIn("- Missing: `reuse`.", comment["body"])
+
+    def test_withdrawals_stay_silent_by_default_and_for_machine_approvals(self):
+        head = self.github.create_pr(1, {"TauCeti/P1.lean": "-- 1\n"})
+        self.review(rubrics=["correctness"])
+        self.ready_statuses(head)
+        self.controller.approve(REPO, 1, head, "kim-em", evidence={"kind": "issue_comment"})
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        self.assertEqual(self.withdrawn_comments(), [])
+        # Enabled, an approval a machine made is still withdrawn silently.
+        self.controller.set_setting("withdrawal_comment_enabled", True, "test")
+        self.controller.approve(REPO, 1, head, "eligibility", evidence={"kind": "eligibility_check"})
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        self.assertEqual(self.withdrawn_comments(), [])
+        self.controller.set_setting("withdrawal_comment_enabled", True, "test")
+        self.ready()
+        self.intake.invalidate(1)
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "waiting")
+        self.review(state="blocking_block", round=2)
+        self.intake.invalidate(1)
+        self.intake.run_once()
+        self.assertEqual(self.controller.input_for(REPO, 1)["state"], "cancelled")
+        self.assertEqual(self.withdrawn_comments(), [])
 
     def test_cancel_survives_restart_ci_change_incidental_review_edit_and_late_legacy_check(self):
         head = self.ready()
@@ -627,7 +829,9 @@ class AdmissionTests(unittest.TestCase):
         self.ready()
         self.intake.run_once()
         self.controller.cancel(REPO, 1, "kim-em")
-        changed = AdmissionPolicy(rubrics=self.config.rubrics, prefix="TauCeti/", allow_files=["TauCeti.lean"])
+        changed = AdmissionPolicy(
+            rubrics=self.config.rubrics, prefix="TauCeti/", allow_files=["TauCeti.lean"], signers=Signers.unchecked()
+        )
         self.intake = AdmissionPoller(self.controller, self.github, REPO, changed, clock=self.clock)
         self.assertEqual(self.intake.run_once()["approved"], 0)
         self.assertEqual(self.controller.inputs()[0]["state"], "cancelled")
@@ -902,7 +1106,9 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.controller.input_for(REPO, 1)["state"], "waiting")
 
     def test_pin_only_pr_keeps_normal_machine_review_requirement(self):
-        self.config = AdmissionPolicy(rubrics=self.config.rubrics, prefix="TauCeti/", allow_files=["lean-toolchain"])
+        self.config = AdmissionPolicy(
+            rubrics=self.config.rubrics, prefix="TauCeti/", allow_files=["lean-toolchain"], signers=Signers.unchecked()
+        )
         self.intake = AdmissionPoller(self.controller, self.github, REPO, self.config, clock=self.clock)
         self.human_approval(files={"lean-toolchain": "leanprover/lean4:v4.36.0-rc2\n"})
         self.intake.run_once()

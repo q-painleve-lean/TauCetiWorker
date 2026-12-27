@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Host execution ignores old containment state and cleans only its owned groups."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import contextlib
 import os
 import signal
@@ -26,6 +29,16 @@ def running(pid):
             return False
     result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
     return bool(result.stdout.strip()) and not result.stdout.strip().startswith("Z")
+
+
+def write_pid(path):
+    """Child-side statements that publish the child's PID at `path` by rename.
+
+    Tests poll for the file and then read it, so it must never exist empty: a reader
+    could see it between open and write, and a TERM handled there would leave it so.
+    """
+    partial = f"{path}.partial"
+    return f"import os; open({partial!r},'w').write(str(os.getpid())); os.replace({partial!r},{str(path)!r}); "
 
 
 class Cleanup(unittest.TestCase):
@@ -60,14 +73,16 @@ class Cleanup(unittest.TestCase):
     def command(self, *, hang=False, inherit_output=False, detached=False, double_fork=False):
         # The background child remains in its parent's group and ignores TERM so
         # successful cleanup has to reach KILL. Some cases deliberately inherit pipes.
+        # It sleeps far longer than any wait below, so only cleanup, never its own exit, ends it.
         code = (
             "import os,signal,sys,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
             + ("exec('if os.fork(): os._exit(0)'); " if double_fork else "")
-            + "open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(60)"
+            + write_pid(self.pidfile)
+            + "time.sleep(3600)"
         )
         parent = (
             "import subprocess,sys,time; from pathlib import Path; "
-            f"child=subprocess.Popen([sys.executable,'-c',{code!r},{str(self.pidfile)!r}]"
+            f"child=subprocess.Popen([sys.executable,'-c',{code!r}]"
             + ("" if inherit_output else ",stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL")
             + (",start_new_session=True" if detached else "")
             + "); "
@@ -80,7 +95,7 @@ class Cleanup(unittest.TestCase):
     def assert_cleaned(self):
         self.assertTrue(self.pidfile.exists())
         pid = int(self.pidfile.read_text())
-        deadline = time.monotonic() + 5  # Two-second TERM grace plus scheduling/reaping time.
+        deadline = time.monotonic() + 30  # Two-second TERM grace plus scheduling/reaping time.
         while running(pid) and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertFalse(running(pid))
@@ -102,7 +117,9 @@ class Cleanup(unittest.TestCase):
 
     def test_tool_timeout_retains_output_and_cleans_owned_children(self):
         with self.assertRaises(subprocess.TimeoutExpired) as error:
-            processes.run(self.command(hang=True), env=self.env, capture_output=True, timeout=1)
+            # The timeout must outlast starting the tool and its child on a loaded runner (the tool
+            # hangs for 60 s); a sub-second one can fire before the child exists.
+            processes.run(self.command(hang=True), env=self.env, capture_output=True, timeout=15)
         self.assertIn(b"ready", error.exception.output)
         self.assert_cleaned()
 
@@ -127,23 +144,25 @@ class Cleanup(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "kernel child subreaping is Linux-specific")
     def test_timeout_reaps_detached_child(self):
         with self.assertRaises(subprocess.TimeoutExpired):
-            processes.run(self.command(hang=True, detached=True), env=self.env, capture_output=True, timeout=1)
+            processes.run(self.command(hang=True, detached=True), env=self.env, capture_output=True, timeout=15)
         self.assert_cleaned()
 
     @unittest.skipUnless(sys.platform == "linux", "kernel child subreaping is Linux-specific")
     def test_detached_orphans_are_reaped_while_the_tool_is_still_running(self):
-        orphan = "import os,sys; open(sys.argv[1], 'w').write(str(os.getpid()))"
+        orphan = write_pid(self.pidfile)
         intermediary = (
-            f"import subprocess,sys; subprocess.Popen([sys.executable,'-c',{orphan!r},{str(self.pidfile)!r}], "
-            "start_new_session=True)"
+            f"import subprocess,sys; subprocess.Popen([sys.executable,'-c',{orphan!r}], start_new_session=True)"
         )
         parent = f"import subprocess,sys,time; subprocess.run([sys.executable,'-c',{intermediary!r}]); time.sleep(60)"
         with processes.owned_process([sys.executable, "-c", parent], env=self.env) as process:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 10
             while not self.pidfile.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(self.pidfile.exists())
-            path = Path(f"/proc/{self.pidfile.read_text()}")
+            path = Path(f"/proc/{int(self.pidfile.read_text())}")
+            # Its own deadline: a slow start must not eat the reaping time. The tool sleeps 60 s,
+            # so reaping within this one still happens before session exit.
+            deadline = time.monotonic() + 10
             while path.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertFalse(path.exists(), "orphan zombie retained until session exit")
@@ -192,7 +211,8 @@ class Cleanup(unittest.TestCase):
         code = (
             "import signal,sys,time; from pathlib import Path; "
             f"signal.signal(signal.SIGTERM,lambda *_: (time.sleep(.15),Path({str(flushed)!r}).write_text('done'),sys.exit(0))); "
-            f"Path({str(self.pidfile)!r}).write_text(str(__import__('os').getpid())); time.sleep(60)"
+            + write_pid(self.pidfile)
+            + "time.sleep(3600)"
         )
         with processes.owned_process([sys.executable, "-c", code], env=self.env) as process:
             deadline = time.monotonic() + 5

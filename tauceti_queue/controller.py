@@ -32,9 +32,22 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
 
-from . import admission_planning, chain, declaration_names, escalation, repair_stall, stuck_heads
+from . import (
+    admission_planning,
+    bump_auto,
+    chain,
+    declaration_names,
+    diagnostics,
+    escalation,
+    forgejo_pr_build,
+    main_integration,
+    notices,
+    repair_stall,
+    stuck_heads,
+)
 from .eligibility import KEEP as BLOCKING_LABELS
 from .mixed_identity import SourceNumber
 from .ports import (
@@ -51,7 +64,7 @@ from .ports import (
     TaskMember,
 )
 from .source_authority import NativeQueueAuthority, SourceAuthorityUnavailable, principal_key
-from .source_ci import NoOwner, RunDeleted
+from .source_ci import LateRun, NoOwner, RunDeleted, live_rank
 from .stale_cache import StaleCache
 from .store import Store, dumps, loads
 from .task_identity import NATIVE_GIT_REFS, TaskBinding, native_retained_ref, native_submission_ref
@@ -68,6 +81,41 @@ VERDICT_CONTEXTS = (BUILD_CONTEXT, "bump-guard", "scope")
 # before its report step ran. The report step always writes its own description, so this text is
 # never a verdict on the source; a bound failed status carrying it is infrastructure.
 INCOMPLETE_BUILD_DESCRIPTION = "sandboxed merge-group build did not complete"
+# The `build` description pr-build.yml's report step posts when the run never recorded the tested
+# H/B/T identity, for example when "Resolve PR head" could not read the queue's train identity feed
+# ("bors identity unavailable"). Nothing was built, so it is no verdict on the source either;
+# TauCetiTools' `self_tested.CUT_OFF_DESCRIPTION` treats the same text as a retryable cut-off.
+IDENTITY_CUT_OFF_DESCRIPTION = "build not run — tested H/B/T identity missing or invalid"
+# The other `build` descriptions with which pr-build.yml's report step says a staging run never built
+# the candidate for a reason outside its source: the complete source fetch failed, a runner setup step
+# (elan, bubblewrap, the toolchain, a cache) failed, or the frozen candidate's integration record
+# could not be prepared from its Git objects. Matched as prefixes, since the setup failure names its
+# step and the report step may append the repair outputs' state.
+NOT_BUILT_DESCRIPTIONS = (
+    IDENTITY_CUT_OFF_DESCRIPTION,
+    "build not run — complete source fetch failed",
+    "build not run — runner setup failed (",
+    "build not run — integration preparation failed",
+)
+# The `build` description for a run that stopped before building because of something the `scope`
+# status names. It is infrastructure only when that `scope` status says the checks themselves did not
+# complete (an unreadable identity, scope or diff); a red bump validator or an oversized diff is a
+# verdict on the source.
+SCOPE_CHECK_DESCRIPTION = "build not run — see the scope check"
+# The generic "trusted scope/config checks did not complete" is not among them: the report step posts
+# it for any `INFRA` flag, including an empty diff or a file name the scope list cannot represent,
+# which every retry of the same tree would meet again.
+SCOPE_INCOMPLETE_DESCRIPTIONS = (
+    "trusted scope guard did not complete",
+    "could not measure the PR diff from local Git objects",
+)
+# "dot-notation lint did not complete" is not retried either: the report step names it ahead of a
+# failed build, audit or shim check, so it does not say the source was not judged.
+# A `build` description that is a decided verdict on the source even though nothing was built.
+CONFIG_REJECTED_DESCRIPTION = "build not run — candidate Lake configuration failed trusted attestation"
+# The `bump-guard` description of a decided bump validator rejection (pr-build.yml posts it before
+# `build` and `scope`).
+BUMP_REJECTED_DESCRIPTION = "Lake pin change is not a validated forward bump"
 LOG_GRACE_SECONDS = 600  # publication grace for a completed run's bound verdicts and failed-build log
 # A source-candidate run's GitHub job and step phases are read at most this often while it runs, and
 # once more when it completes; observation itself stays on `polling_interval_seconds`. Only the head's
@@ -75,17 +123,30 @@ LOG_GRACE_SECONDS = 600  # publication grace for a completed run's bound verdict
 # installation token), so this costs at most one call a minute.
 SOURCE_PHASES_INTERVAL_SECONDS = 60
 DISPATCH_EVENT = "tauceti-bors-staging"
+# The seed service name a worker records for a fetch from the unaudited scope (`repair.UNAUDITED_SERVICE`):
+# outputs a failed staging run built, which never give an attestation's artifact pool clean provenance.
+UNAUDITED_SEED_SERVICE = "tauceti-unaudited"
 # How many of a batch's previous tips a CI dispatch names in `repair_outputs_revs`.
 REPAIR_OUTPUTS_PREVIOUS_TIPS = 4
 # How many of the most recently landed heads lend their published tips as fetch candidates.
 REPAIR_OUTPUTS_LANDED_HEADS = 2
-# Staging is dispatched only on a base with a published Lake cache (`Controller._base_cache_ready`).
-# The base is covered by the revision map of itself or of a first-parent ancestor at most this many
-# commits back whose difference from the base touches no Lake build input (`lake_build_input`).
+# Staging on a base with no published Lake cache journals `dispatch-unpublished-base`
+# (`Controller._base_cache_ready`). The base is covered by the revision map of itself or of a
+# first-parent ancestor at most this many commits back whose difference from the base touches no
+# Lake build input (`lake_build_input`).
 BASE_CACHE_ANCESTORS = 20
-# `batches.urgent` of an emergency batch, which dispatches without waiting for a published base: it
-# is the means of publishing `main` again after an out-of-queue push.
+# How long a base found unpublished is remembered before it is probed again: a dispatch retried on
+# the same base does not repeat the probe, which can take minutes when the endpoint is slow.
+BASE_CACHE_MISS_SECONDS = 600
+# `batches.urgent` of an emergency batch.
 URGENT_EMERGENCY = 2
+# An emergency request whose allocation ends empty without a refusal (`_build_emergency`) is retried on
+# the next pass once; each further consecutive empty allocation for the same accepted head waits
+# `EMERGENCY_RETRY_BASE_SECONDS * 2**(n - 2)` seconds, at most `EMERGENCY_RETRY_CAP_SECONDS`, before
+# the next allocation (`evidence.emergency.retry`), so a persistent probe failure is not reallocated
+# every pass.
+EMERGENCY_RETRY_BASE_SECONDS = 15
+EMERGENCY_RETRY_CAP_SECONDS = 300
 # `batches.lane` of the control-file lane batch (`_lane_batch`): GitHub PRs whose own diff leaves the
 # native path policy, staged ahead of the ordinary open batches while `control_lane_enabled` is on.
 LANE_CONTROL = "control"
@@ -93,12 +154,51 @@ LANE_CONTROL = "control"
 CONTROL_EVIDENCE = "control_files"
 # `inputs.last_probe` of a GitHub input the lane could not classify yet (its head is unavailable).
 CONTROL_UNCLASSIFIED = "control-lane: waits for its head to be classified"
+# Beside `CONTROL_EVIDENCE`: the input's own paths outside the native path policy (None when more than
+# `CONTROL_PATHS_LIMIT`) and the merge base they were read from (None when there was none), which an
+# admin approval must name for the input to join ordinary batches (`_scope_grant`, decision 344).
+CONTROL_PATHS = "control_paths"
+CONTROL_MERGE_BASE = "control_merge_base"
+CONTROL_PATHS_LIMIT = 1000
 MERGED_TITLE_PREFIX = "[Merged by Bors] - "  # what bors-ng writes when it closes a squash-landed member
+# Approvals whose status comment starts at approval (a person's `bors` or `gerat` command); an
+# approval by review policy gets its first status comment when it enters staging.
+HUMAN_NOTICE_KINDS = frozenset({"issue_comment", "pull_request_review"})
+# The inputs whose status comment is still followed (`_sweep_status_notices`), and how often the sweep runs.
+STATUS_OPEN = "status_notice_open"
+STATUS_SWEEP_SECONDS = 300
 COMMENT_MARKER = "tauceti-queue"
 
 # Settings an operator can change at runtime (`set_setting`), with their initial values. The type of
 # the initial value is the type a new value must have.
 DEFAULT_SETTINGS: dict[str, Any] = {
+    # The main-integration backfill (`main_integration.py`, decision 175 B): while PR CI is idle, build
+    # queued members of unsealed batches merged onto the current canonical commit, and take a member
+    # whose build fails twice out of its batch before it seals. Off by default; the runtime switch.
+    "main_integration_enabled": False,
+    # False records results without taking anything out.
+    "main_integration_take_out": True,
+    "main_integration_max_in_flight": 8,
+    "main_integration_interval_seconds": 120,
+    # A result on a main younger than this is fresh evidence; older ones are asked again.
+    "main_integration_fresh_seconds": 6 * 3600,
+    "main_integration_timeout_seconds": 3 * 3600,
+    "main_integration_deferred_retry_seconds": 600,
+    "main_integration_checks_per_pass": 20,
+    # PR builds of Forgejo PR heads (`forgejo_pr_build.py`, decision 215): the queue dispatches
+    # TauCeti's pr-build for each new or updated Forgejo PR head that is not self-tested and copies
+    # the result to Forgejo as the `build` status. Off by default; the runtime switch.
+    "forgejo_pr_build_enabled": False,
+    # One pass (one GraphQL read of every outstanding build's status) at most this often.
+    "forgejo_pr_build_interval_seconds": 120,
+    "forgejo_pr_build_max_in_flight": 16,
+    "forgejo_pr_build_timeout_seconds": 6 * 3600,
+    "forgejo_pr_build_retry_seconds": 600,
+    # The GitHub accounts whose `main-integration` status is a verdict (the CI status App).
+    "forgejo_pr_build_status_creators": ["tauceti-live-ci"],
+    # Admit an unlabelled Forgejo head only once the queue's PR build of it is green, as GitHub
+    # admission waits for `build`. A `self-tested` head is admitted without one. Off by default.
+    "forgejo_admission_requires_build": False,
     "insertion_age_window": 16,
     "open_batch_limit": 2,
     # Freeze oldest unsealed batches at this size until two active batches are sealed in total.
@@ -122,6 +222,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "forgejo_placement_enabled": True,
     "claim_ttl_seconds": 900,
     "dispatch_timeout_seconds": 600,
+    # Decision 304: while the queue's own recent dispatches show GitHub creating runs late, the wait
+    # for a dispatch's run doubles per late dispatch in a row, up to this (`_dispatch_timeout`).
+    "dispatch_timeout_max_seconds": 2700,
+    # Decision 304: how often the head's closed attempts are searched for runs GitHub created late
+    # (`_reconcile_late_runs`); 0 turns the search, and so late-run adoption and cancelling, off.
+    "late_run_scan_seconds": 300,
     # An in-progress run counts as lost only when neither its jobs nor GitHub's direct read of the run
     # (`updated_at`) have moved for this long; until then a long build is a `stall` reason line.
     "lost_run_seconds": 14400,
@@ -149,6 +255,22 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # admission inputs (one GraphQL call) and hold the insertion unless they still match what
     # admission evaluated. False keeps today's local check only.
     "admission_insertion_check": False,
+    # Decision 243: when the review policy withdraws a human approval, say why on the PR, once per
+    # head (`AdmissionPoller._withdrawal_comment`). False withdraws silently, as before.
+    "withdrawal_comment_enabled": False,
+    # Decision 263 (b): one status comment per approved head, posted when a person approves it or
+    # when it enters staging, and edited in place as it moves (`notices.status_body`). Off until
+    # the wording is approved.
+    "status_notices_enabled": False,
+    # Decision 263 (a): reply to a refused `bors r+` and to every `bors r-`/`bors cancel`
+    # (`notices.approve_refusal`, `notices.withdraw_reply`). Off until the wording is approved.
+    "command_replies_enabled": False,
+    # The live progress link the notices and replies carry; `{number}` is the PR number and
+    # `{forge}` is `github` or `forgejo` (without `{forge}`, a Forgejo link gets `?forge=forgejo`).
+    # Decision 263: read `gerat`/`bors` commands on Forgejo PRs (the comment feed) and run them as
+    # GitHub's are run, with the commenter's Forgejo repository permission. False ignores them.
+    "forgejo_commands_enabled": False,
+    "status_notice_url": "https://ci-data.taucetiproject.org/queue/pr/{number}",
     "membership_label": "bors-staging",
     # Added to a landed member whose commit the queue modified (one with an edit summary in its landing
     # comment); created in the repository on first use. Empty disables it.
@@ -168,11 +290,54 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "prepare_quiet_seconds": 600,
     # Replay the oldest open batch onto the head's tip once the head's chain is submitted and waits
     # for its CI verdict, so the next head seals from the result without a replay (`_pre_rebase`).
+    # A `pre_rebase` task resolves textual conflicts only: the worker runs no verification build and
+    # no repair rounds on it (decision 153, S1), so a later batch never acts on the head's own
+    # failures. Verification and repair on the head's tip are `prepare_pre_rebased`'s, only once that
+    # tip is known-good; otherwise they happen once the batch is the head, on `main`. While this is
+    # on, the next batch is never rebased onto `main` unless the head has failed CI (`_successor_rebase_held`).
     "pre_rebase_enabled": True,
+    # Decision 294: while the next batch is prepared on the head's tip, pre-rebase the batch behind it
+    # onto the next batch's pre-rebased chain (`_pre_rebase_behind_next`), so its conflicts are
+    # resolved off the critical path and its own preparation starts as soon as the next batch seals.
+    # Off: the batch behind waits until the next batch is the head, as before.
+    "pre_rebase_overlap_enabled": True,
+    # Shorten the handoff to the next batch (ref-498 lever 2): when the batch ahead becomes the head
+    # with a tip its preparation changed, a claimed `pre_rebase` task of the batch behind made onto
+    # its old pre-rebased tip, claimed for less than `pre_rebase_takeover_seconds`, is superseded
+    # rather than waited for (`_retire_behind_next`); and a `pre_rebase` task onto the head's tip
+    # seals its batch's membership (`_replay_pre_rebase`), so insertions while it runs cannot force a
+    # second resolution. Off: the batch behind waits for that work and takes insertions, as before.
+    "pre_rebase_handoff_enabled": True,
+    # A claimed `rebase_conflict` task onto `main` of the next batch younger than this is superseded
+    # when its pre-rebase onto the head's tip can start (`_take_over_rebase`); an unclaimed one always
+    # is. An older claim runs to the end. 0: only an unclaimed one is taken over.
+    "pre_rebase_takeover_seconds": 1200,
     # Build, repair and publish an open batch's usable pre-rebase on the head's tip (a `prepare` task
-    # of the pre-rebased chain, `_prepare_pre_rebased`), so the head it seals as reaches CI with
-    # published outputs for its exact tip. Applies to the batches own-base preparation applies to.
+    # of the pre-rebased chain, `_prepare_pre_rebased`), only while that tip has passed its own
+    # verification (`_head_tip_verified`), so a later batch never acts on the head's own failures
+    # (task 1416). Work done on a tip that then fails CI or moves is discarded, not carried
+    # (`_discard_unverified_pre_rebase`). Decision 174 restored it after S1 (decision 153) turned it off.
+    # Creating the task seals the batch's membership (step 3): the head seals only what was verified.
     "prepare_pre_rebased": True,
+    # When the head is dispatched to staging on a tip no worker has verified, verify it locally on a
+    # repair worker at the same time (a speculative `repair` task, `_schedule_parallel_check`): a clean
+    # check makes the tip known-good, so the next batch is prepared on it; errors are repaired at once
+    # and the repaired tip is staged in place of the running one (decision 172 A, 174 step 4). Off by
+    # default: production turns it on as a runtime setting, which is also its off switch.
+    "parallel_check_enabled": False,
+    # Decisions 199 B and 200: once the next batch's preparation on the head's tip is adopted with a
+    # passing local verification, send its trusted run for exactly that tip at once, based on the
+    # head's tip, and adopt that run when the batch seals as that tip (`_early_staging`). Off: the
+    # batch is dispatched when it becomes the head, as before; turning it off cancels live early runs.
+    "early_staging_enabled": False,
+    # How many early runs of one prepared tip may end as infrastructure failures before the batch
+    # waits to be staged as the head.
+    "early_staging_infrastructure_retries": 1,
+    # Decision 200, "the preparation counts": send a head (or the next batch's early run) whose tip the
+    # worker's accepted attestation covers (`_attestation_problem`) as an attested landing, which
+    # pr-build lands without rebuilding (`tauceti-bors-attested`). Any attested run that does not pass
+    # is an infrastructure failure, and the tip is then staged in full. Off: every run is full staging.
+    "attested_landing_enabled": False,
     # Labels by which an author opts a PR out of agent repair (case-insensitive): such a member is never
     # edited; when it would need an edit the agent empties it and the queue withdraws it as
     # `problem-anticipated` (`_anticipate`).
@@ -182,6 +347,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # explanatory comment to its author (`_withdraw_member`). False defers the decision to landing,
     # where an empty final commit is rejected and its PR closed (`_enqueue_rejection_effects`).
     "withdraw_emptied_at_adoption": True,
+    # A `missing-source` refusal still standing at its head this long after the queue first refused it
+    # is handed to the PR's worker (`_hand_off_missing_sources`). Until then `_recheck_missing_sources`
+    # can re-admit it unchanged, and a recovery request would hold that head on Forgejo. 0: hand off at once.
+    "missing_source_handoff_seconds": 21600,
     # Infrastructure failures of one head version re-dispatch with short backoff
     # (`infrastructure_retry_backoff_seconds`) this many times; then the queue backs off automatically,
     # `automatic_retry_seconds` doubling up to `automatic_retry_max_seconds` between re-dispatches,
@@ -200,17 +369,57 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "repair_stall_checkpoints": 3,
     "repair_stall_retry_seconds": 1800,
     "repair_stall_retry_max_seconds": 14400,
+    # A repair task whose claims this many times in a row end as releases with the same reason and the
+    # same normalized error (and no submission in between) is stalled too: a worker failing the same way
+    # before it can submit. The queue alerts once and keeps offering the task. 0: off.
+    "repair_stall_releases": 4,
+    # The host-wide Lean job budget of the repair workers (decision 330 A, `repair_lean_budget`): the
+    # next head's pre-rebased preparation builds at up to this many Lean jobs while the other workers'
+    # builds share what it leaves of `repair_lean_job_budget`, with memory watched. Sent in every claim
+    # and renewal, so a change reaches running tasks. At most the workers' per-build cap (16), or a
+    # budget of 0: every build at the per-build cap, as before.
+    "critical_lean_jobs": 32,
+    "repair_lean_job_budget": 48,
+    # Decision 395 C: a `prepare` task hands its batch to CI once the build is green. Its worker checks
+    # leave out the audit's import and axiom scan, which the head's CI runs anyway; the duplicate-declaration
+    # check, the environment lint (ending with the whole library), the module-system check and the source
+    # lints still run. On: a prepare runs every check, as before.
+    # Sent in the claim (`extra.whole_library_checks`), so a change reaches the next claimed prepare.
+    "prepare_whole_library_checks": False,
+    # Decision 395 B, the per-module elaboration limit (`module_times`): after a green build a `prepare`
+    # task removes a member that adds a module taking over `module_time_new_limit_seconds`, or makes a
+    # module it changes more than `module_time_slowdown_percent` of its earlier time and more than
+    # `module_time_slowdown_seconds` slower, measured alone. The build's times, divided by
+    # `module_time_queue_factor_percent` (measured 1.54 times, 16 Dec 2026), pick the modules to measure.
+    # The member is emptied with an explanation naming the module, its time and the limit, and withdrawn
+    # like a member a repair emptied. Sent in a prepare's claim (`extra.module_time_limits`); 0 turns a
+    # rule off.
+    "module_time_new_limit_seconds": 300,
+    "module_time_slowdown_percent": 150,
+    "module_time_slowdown_seconds": 60,
+    "module_time_queue_factor_percent": 150,
     # A head whose version, tip, base, CI attempt and open task have all stayed the same this long has
     # made no progress: one alert, and one message when it moves again. 0: off.
     "head_progress_alert_seconds": 10800,
-    # Staging is dispatched only on a base whose exact Lake revision map (or that of an ancestor with
-    # the same build inputs) is published at this public endpoint, the one `pr-build.yml` reads
-    # (`LAKE_CACHE_REVISION_ENDPOINT_PUBLIC`). Empty disables the requirement. A base found
-    # unpublished is probed again after `base_cache_recheck_seconds`; a wait of
-    # `base_cache_alert_seconds` raises a status alert and one direct message (0: never).
+    # A stalled emergency head is ejected (docs/queue/escalation.md, "Ejecting a stalled emergency
+    # head"): when its open repair or rebase-conflict task has been given back or had a result rejected
+    # this many times since its last adopted result or checkpoint (or its creation), or has gone this many
+    # seconds without one while given back or rejected at least `STALLED_HEAD_MIN_RELEASES` times, the
+    # controller ends the emergency batch and, unless a worker crash or infrastructure event was among
+    # them, withdraws the PR's approval, as `gerat emergency-` and `gerat r-` would. 0 turns each rule off.
+    "stalled_head_eject_releases": 6,
+    "stalled_head_eject_seconds": 10800,
+    # The same rule for an ordinary head (docs/queue/escalation.md, "Pulling a stalled ordinary head"):
+    # the member its stalled task names is pulled as `gerat eject` would pull it; a stall no one member
+    # explains ends the batch with every member waiting again, once per member. Off by default until
+    # the attribution follow-ups in https://github.com/TauCetiProject/TauCetiWorker/issues/1250 are
+    # addressed: ordinary heads are then only reported, and `gerat eject` pulls their blocking PR by hand.
+    "stalled_head_eject_ordinary": False,
+    # Before staging, a head's base is looked up at this public endpoint, the one `pr-build.yml`
+    # reads (`LAKE_CACHE_REVISION_ENDPOINT_PUBLIC`): with no exact Lake revision map for it (or for
+    # an ancestor with the same build inputs) the head is still dispatched, cold, and the dispatch
+    # journals `dispatch-unpublished-base` (decision 425). Empty skips the lookup.
     "base_cache_endpoint": "https://cache.taucetiproject.org/revisions",
-    "base_cache_recheck_seconds": 120,
-    "base_cache_alert_seconds": 7200,
     # The emergency lane (`bors emergency`, `POST /admin/emergency`): a repository admin's request that
     # an approved PR become the next head as a single-member batch (`_emergency`). Off: every request
     # is refused `disabled`; a request already accepted keeps running.
@@ -219,12 +428,46 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # (`_evict`) unless that head is about to land or publishing its final oleans. Off: it waits for
     # the running head to land.
     "emergency_evict": False,
+    # The automatic Mathlib bump (`bump_auto.py`, docs/queue/operations.md, "Automatic Mathlib bumps"):
+    # while on, the controller itself approves the open bump PR and requests the emergency lane for it,
+    # inside the daily UTC window [start, end), at least `bump_auto_min_gap_seconds` after the previous
+    # automatic attempt ended, and withdraws it as `gerat emergency-` and `gerat r-` would when it has
+    # not landed `bump_auto_max_seconds` after it started. `bump_auto_toolchain` also allows a bump that
+    # moves `lean-toolchain`; off, only Mathlib-only bumps. The controller sets `bump_auto_blocked` when
+    # an attempt is withdrawn or ends without landing (bar a conflict with main before it held the
+    # head); nothing starts again until an admin sets it back to false.
+    "bump_auto_emergency": False,
+    "bump_auto_toolchain": False,
+    "bump_auto_window_start_hour": 14,
+    "bump_auto_window_end_hour": 18,
+    "bump_auto_min_gap_seconds": 144000,
+    "bump_auto_max_seconds": 14400,
+    "bump_auto_blocked": False,
     # The control-file lane (`_control_lane_active`, docs/queue/mixed-sources.md): with mixed sources
     # admitted under GitHub primary, a GitHub PR whose own diff leaves the native path policy is staged
     # in its own batch, which becomes the head ahead of every ordinary open batch, and is never repaired.
-    # Off: every lane rule is off and a live lane batch is staged as an ordinary open batch.
+    # Off (decision 344): such a PR joins ordinary batches once a repository admin approved its head
+    # (`_scope_grant`), is still never repaired, and a live lane batch is staged as an ordinary open batch.
     "control_lane_enabled": False,
+    # Decision 330 B: when the head slot frees, the control-file lane batch waits one turn behind the
+    # next ordinary batch if that batch has a finished or claimed preparation on `main`
+    # (`_lane_yields_to`), instead of overtaking it and discarding that work; it then goes next. Off:
+    # the lane batch always becomes the head first, as before. `bors emergency` still lands one PR
+    # ahead of both.
+    "control_lane_yields_to_prepared": True,
+    # Sprint mode (docs/queue/operations.md, "Sprint mode"): while non-empty, only waiting inputs whose
+    # PR carries this label (case-insensitive, `inputs.labels`) enter batches, the control-file lane's
+    # included; every other approved input keeps its approval and waits. Setting a label dissolves
+    # every open batch but the emergency batch and a head it evicted (`_dissolve_open_batches`); the
+    # head is never touched, and the emergency lane works as usual.
+    # Empty: normal batching.
+    "sprint_label": "",
 }
+
+# Settings that no longer exist. Setting or seeding one is accepted and ignored, so an older client,
+# script or stored value keeps working; a value still in the store is never read.
+# `base_cache_recheck_seconds`, `base_cache_alert_seconds`: the wait for a published base (decision 425).
+RETIRED_SETTINGS = frozenset({"base_cache_recheck_seconds", "base_cache_alert_seconds"})
 
 # The actor of the values `seed_setting` writes from the configuration file's `[settings]`.
 SEED_ACTOR = "configuration"
@@ -243,9 +486,15 @@ MISSING_SOURCE_IN_FLIGHT = "missing-source-in-flight"  # an input waiting for a 
 # The evidence key of a `missing-source` refusal's dependency fingerprint: what `main` and the batches
 # introducing sources held for the refused gaps. The refused head is re-admitted when it changes.
 MISSING_SOURCE_WATCH = "missing_source_watch"
+# When the queue first refused this input's head as `missing-source` (`_hand_off_missing_sources`).
+MISSING_SOURCE_FIRST_REFUSED = "missing_source_first_refused"
 # The cancellation reason of a `missing-source` refusal whose dependencies changed: admission reads
 # the PR again and, if it would still admit the head, restores the input (`restore_missing_source`).
 MISSING_SOURCE_RECHECK = "missing-source-recheck"
+# The `last_probe` of an input whose only import gaps in a batch are inherited (`_inherited_gaps`): the
+# PR changed neither the importer nor the source, so the batch's older base, or a batch-mate, made the
+# gap. The input waits and is probed against the next open batch, as after a textual conflict.
+MISSING_SOURCE_INHERITED = "missing-source-inherited"
 # The cancellation reason of a `no_repair` member the agent emptied: withdrawn until the PR it
 # interacts with lands on `main` (then `needs-rebase`) or leaves the queue (then re-admitted).
 PROBLEM_ANTICIPATED = "problem-anticipated"
@@ -254,11 +503,64 @@ PROBLEM_ANTICIPATED = "problem-anticipated"
 EMPTY_COMMIT = "empty-commit"
 # The head-progress alert's wording, which the public observation recognises (`monitoring.py`).
 HEAD_NO_PROGRESS_TEXT = repair_stall.HEAD_ALERT_TEXT
+# Releases that say nothing about the task: the worker was stopped, or inference was unavailable (the
+# inference hold covers that). They neither count toward nor break a run of identical releases.
+STALL_IGNORED_RELEASES = ("worker-stopped", "inference_unavailable", "prepared_clean")
+# Releases a stalled emergency head's ejection does not count: those above, and a claim the controller
+# itself released (`superseded`).
+STALLED_HEAD_UNCOUNTED = (*STALL_IGNORED_RELEASES, "superseded")
+# "Claimed repeatedly": the fewest counted releases the time rule of the ejection needs, so a head no
+# worker has tried (all workers down, inference unavailable) is never ejected by the clock alone.
+STALLED_HEAD_MIN_RELEASES = 3
+# The actor the ejection's journal entries and withdrawal name.
+STALLED_HEAD_ACTOR = "controller:stalled-head"
+# The most findings a repair checkpoint carries (`repair_task.CHECKPOINT_FINDINGS`, `repair_checkpoint`).
+CHECKPOINT_FINDINGS = 20
+# The finding kinds that say what failed (`diagnostics`, the `conflict` of a rebase-conflict task);
+# the other diagnostics of a task are context for the agent (admission predictions, a pre-rebased
+# chain) and name no failure.
+STALLED_HEAD_FAILURES = ("compiler", "audit", "lint", "policy", "conflict", "infrastructure")
+# A counted release is the agent's judgement only when it is `agent_failed` with an error that is not a
+# worker crash: the repair worker also gives a task back as `agent_failed` when an exception escapes
+# after the agent ran (`repair_task`: "<ExceptionClass>: <message>", as batch 506's `KeyError:
+# 'members'`, or any `<CamelCaseName>: ` such as `SandboxUnavailable: ...`), something timed out, or
+# a process ended abnormally (killed by a signal, exit 124 at a time limit, 126/127 not launched, 70
+# for an incomplete child cleanup, 129 to 192 for a shell's 128 + signal number, such as 134 SIGABRT,
+# 137 SIGKILL, 139 SIGSEGV and 143 SIGTERM) or a delivery retry found its worktree gone. Every other
+# counted reason (`artifacts_unavailable`, `agent_launch_failed`, `expired`, `error`, ...) is a crash or
+# infrastructure release. A stall with any such release never withdraws a PR.
+STALLED_HEAD_JUDGEMENT = "agent_failed"
+STALLED_HEAD_CRASH = re.compile(
+    r"^\s*(?:Traceback\b|[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Expired|Timeout)\b|[A-Z]\w*(?:\.\w+)*: )"
+    r"|\btimed? ?out\b"
+    r"|\bexit(?:ed)?(?: with)?(?: code| status)? (?:-\d+|70|124|126|127|129|1[3-8]\d|19[0-2])\b|\bdid not finish normally\b"
+    r"|\bdelivery retry\b|\bworktree is gone\b",
+    re.IGNORECASE,
+)
+# A result the queue rejects counts toward the stall as a release does, until a result is adopted (a
+# checkpoint also starts the count again). Rejected for the result's own content (`invalid-chain`,
+# `no-repair-edited`, `explanation-required`, ...), it is the agent's judgement; rejected for these
+# reasons, which say nothing about the result, it is an infrastructure event.
+STALLED_HEAD_STALE_REJECTIONS = (
+    "claim-expired",
+    "claim-superseded",
+    "version-mismatch",
+    "policy-changed",
+    "scope-unavailable",
+    "not-authorized",
+    "tip-unavailable",
+)
 # How many escalations the controller keeps for the status page.
 ESCALATIONS_KEPT = 50
 # The most CI findings a withdrawal or rejection comment quotes.
 COMMENT_FINDINGS = 8
 NEEDS_REBASE_LABEL = "needs-rebase"
+# Lifecycle label GitHub's PR-status reconciler sets when every per-PR prerequisite passes. A refused
+# head leaves it; the reconciler then reads the recovery request and reports `awaiting-author`.
+READY_TO_MERGE_LABEL = "ready-to-merge"
+# Head-bound recovery requests (TauCetiTools survey_facts.rebase_heads): this prefix, and the head in a
+# `<!--tauceti-rebase:v1 HEAD-->` line, which the source adapter appends for `recovery_head`.
+RECOVERY_PREFIX = "Merge-queue recovery for head `"
 # How `repaired_label` is created when the repository lacks it.
 REPAIRED_LABEL_COLOR = "d4c5f9"
 REPAIRED_LABEL_DESCRIPTION = "The merge queue modified this contribution while integrating it; see the landing comment"
@@ -282,6 +584,8 @@ TASK_SUPERSEDED = "superseded"
 TASK_REPAIR = "repair"
 TASK_REBASE_CONFLICT = "rebase_conflict"
 TASK_PREPARE = "prepare"
+# The diagnostic of the head's parallel local check (`_schedule_parallel_check`).
+PARALLEL_CHECK = "parallel_check"
 # `claim_task` hands out the lowest value first, then the oldest task: the head's own tasks always
 # come first, then the oldest open batch's pre-rebase onto the head, then the background preparation
 # of an open batch.
@@ -313,8 +617,36 @@ PRE_REBASE_USABLE = (PRE_REBASE_CLEAN, PRE_REBASE_ADOPTED)
 OUTCOME_PENDING = "pending"
 OUTCOME_PASS = "pass"
 OUTCOME_SOURCE_FAILURE = "source-failure"
+# `_refresh_unlocated_diagnostics`: a failed read of a run's log is retried this often, this many times.
+DIAGNOSTICS_REFRESH_RETRY_SECONDS = 300
+DIAGNOSTICS_REFRESH_TRIES = 12  # an hour: longer than a GitHub rate-limit hold
 OUTCOME_INFRASTRUCTURE = "infrastructure"
 OUTCOME_SUPERSEDED = "superseded"
+# `ci_attempts.outcome_detail` prefix of a closed attempt that a re-adoption of an older attempt of the
+# same tip set aside (`_readopt_live_run`): it keeps its outcome, so the retry count stands, but is no
+# longer the head's current attempt (`_current_attempt`), so the re-adopted run's result is observed.
+READOPTED_OVER = "readopted-over:"
+# Decision 304: GitHub can create a dispatch's run long after it accepted the dispatch. A dispatch
+# counts as late when its run appeared `dispatch_timeout_seconds` or more after it was sent, or it
+# closed with no run at all; only dispatches sent this recently count (`_slow_dispatch_streak`), and
+# only closed attempts sent this recently are searched for late runs (`_reconcile_late_runs`).
+SLOW_DISPATCH_WINDOW_SECONDS = 4 * 3600
+# The `outcome_detail` prefixes of an attempt closed because its dispatch produced no run in time.
+NO_RUN_DETAILS = ("unowned-run:", "no-run:")
+# A late run is never cancelled once it is this old: a queued run that old is one of GitHub's zombie
+# runs (docs/queue/github-zombie-runs.md), which are left alone.
+ZOMBIE_RUN_AGE_SECONDS = 24 * 3600
+# `ci_attempts.early`: 0 an ordinary head attempt; 1 the trusted run of an open batch's prepared tip,
+# sent before it is the head (`_early_staging`); 2 such a run the batch adopted when it sealed as that tip.
+EARLY_PENDING = 1
+EARLY_ADOPTED = 2
+# `ci_attempts.dispatch_kind`: the trusted workflow an attempt was sent as.
+DISPATCH_STAGING = "staging"
+DISPATCH_ATTESTED = "attested"
+# Decision 200: a worker's attestation of its passing verification (`tauceti_queue.repair_task.attestation`),
+# and what it must have taken from `main` to stand in for staging's checks (`_attestation_problem`).
+ATTESTATION_SCHEMA = "tauceti-queue.attestation/v1"
+ATTESTED_POLICY_PATHS = ("tauceti.toml", "scripts")
 # Run statuses GitHub reports for a run that has not finished: such a run is never re-dispatched over.
 LIVE_RUN_STATUSES = ("queued", "in_progress", "waiting", "requested", "pending")
 # The detail of an in-progress run declared lost after a direct read confirmed it stale. Such a run is
@@ -353,15 +685,15 @@ def revision_map_published(url: str, *, timeout: float = 30.0) -> bool:
     """Whether `url` serves a Lake revision map: an anonymous GET, validated like `lake_cache_probe.probe`.
     A 404 is False; any other failure raises, which the caller treats as unpublished."""
     import urllib.error
-    import urllib.request
 
     from tauceti_tools.assets.scripts.lake_cache_probe import parse_map
 
+    from tauceti_worker import cache_http
+
     from .github_app import ssl_context
 
-    request = urllib.request.Request(url, headers={"User-Agent": "tauceti-queue"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=ssl_context()) as response:
+        with cache_http.urlopen(url, timeout=timeout, context=ssl_context()) as response:
             raw = response.read()
     except urllib.error.HTTPError as error:
         if error.code == 404:
@@ -448,6 +780,63 @@ def publishing(phases: list[dict[str, Any]]) -> bool:
             return False
         started = started or phase.get("started_at") is not None
     return built and started
+
+
+# Outbox kinds that steer the queue itself (promotion, mixed-source sync, run cancellation, status
+# redelivery): the drain performs them before anything else.
+OUTBOX_CONTROL_KINDS = frozenset({"promote", "mixed-sync", "cancel_run", "retry_status_delivery"})
+# While the status sweep's refreshes wait behind other entries, one in this many drained entries is
+# a refresh, so a steady stream of other work cannot starve them.
+OUTBOX_SWEEP_SHARE = 4
+
+
+def _is_sweep_refresh(entry: dict[str, Any]) -> bool:
+    return entry["kind"] == "status_notice" and ":sweep:" in entry["key"]
+
+
+def _outbox_order(
+    pending: list[dict[str, Any]], due: list[dict[str, Any]], since_sweep: int = 0
+) -> list[dict[str, Any]]:
+    """The order in which the drain performs the `due` entries (`pending` is every pending entry, by id;
+    `since_sweep` counts the entries performed since the last sweep refresh, across drains).
+
+    First the control operations and the retained refs (as the batched push already does). Then each
+    membership label (`member-label:`, the `bors-staging` the review bots and the survey read to learn
+    that the queue holds a PR) unless an older pending entry, due or backing off, concerns the same PR:
+    it overtakes only other PRs' entries, so every PR's comments, closes and label changes keep their
+    order. Then the other entries, oldest first. The status sweep's refreshes (`_sweep_status_notices`)
+    come last: one per followed input whenever its batch or a batch ahead changes, so a landing or a
+    seal enqueues hundreds at once, and they held the labels enqueued after them for half an hour or
+    more (issue 1320). A status notice renders the input as it is when performed, so running a
+    refresh after later entries never shows an older state; one in `OUTBOX_SWEEP_SHARE` drained
+    entries is a refresh while both wait. Status notices carry no PR number and never hold a label."""
+    early: set[int] = set()
+    touched: set[str] = set()
+    for entry in pending:
+        number = loads(entry["payload"], {}).get("number") if entry["kind"] != "status_notice" else None
+        key = dumps(number) if number is not None else None
+        if entry["kind"] == "labels" and entry["key"].startswith("member-label:") and key not in touched:
+            early.add(entry["id"])
+        if key is not None:
+            touched.add(key)
+
+    def tier(entry: dict[str, Any]) -> int:
+        if entry["kind"] in OUTBOX_CONTROL_KINDS or entry["kind"] == "retain_ref":
+            return 0
+        return 1 if entry["id"] in early else 2
+
+    sweep = [e for e in due if _is_sweep_refresh(e)]
+    rest = sorted((e for e in due if not _is_sweep_refresh(e)), key=lambda e: (tier(e), e["id"]))
+    order: list[dict[str, Any]] = []
+    taken = 0
+    for entry in rest:
+        if taken < len(sweep) and since_sweep >= OUTBOX_SWEEP_SHARE - 1:
+            order.append(sweep[taken])
+            taken += 1
+            since_sweep = 0
+        order.append(entry)
+        since_sweep += 1
+    return order + sweep[taken:]
 
 
 def _finalizer_finding(finding: dict[str, Any]) -> bool:
@@ -652,6 +1041,8 @@ class Controller:
         self._live_lock = threading.Lock()
         # (attempt id, run id, run attempt) -> (time, run status) of the last phase read of a source run.
         self._source_phases_read: dict[tuple[Any, str, int], tuple[float, str]] = {}
+        # When each (batch, version) last had its closed attempts searched for late runs (decision 304).
+        self._late_run_scans: dict[tuple[int, int], float] = {}
         # The keys of `_source_phases_read` whose last read failed (`_eviction_observation` needs a fresh one).
         self._source_phases_unavailable: set[tuple[Any, str, int]] = set()
         self.source_authority = source_authority
@@ -718,6 +1109,7 @@ class Controller:
         self._renewing_guard = threading.Lock()
         self._wake = threading.Event()
         self._reasons: list[str] = []
+        self._outbox_since_sweep = 0  # entries the drain performed since its last status sweep refresh
         # The last status document and the monotonic time it was taken, served by `status()` when the
         # lock is held by a long tick.
         self._status_snapshot: tuple[float, dict[str, Any]] | None = None
@@ -728,8 +1120,12 @@ class Controller:
         ):
             raise ValueError("controller source repository or branch differs from its CI policy")
         self._canonical: str | None = self.store.get_setting("state:canonical_sha")
+        # The batch whose observed landing `_landed` is recording while the controller lock is free.
+        self._recording_landing: int | None = None
         # The canonical commit and active batch tips `_recheck_missing_sources` last looked at.
         self._missing_source_signature: tuple[Any, ...] | None = None
+        # The `missing-source` refusals `_refused_for_inherited_gaps` found to have a gap of their own.
+        self._own_gap_refusals: set[tuple[int, str, str | None]] = set()
         # Labels this process has made sure exist in the repository (`_ensure_labels`).
         self._labels_ensured: set[tuple[str, str]] = set()
         # Where escalations are told to the operator besides the status page (`_notify`): the Zulip
@@ -760,9 +1156,10 @@ class Controller:
         # The CI recovery pass's stuck-head report (configuration `ci_recovery_report`), read for the
         # status and its one direct message per stuck period (`stuck_heads`). None: not reported.
         self.stuck_heads_report: str | None = None
-        # Reads a Lake revision-map URL for the published-base requirement (`_base_cache_ready`). None
-        # (the fixtures, native sources) leaves the requirement off; the service passes
-        # `revision_map_published`. Per base: (covering revision or None, checked at, detail).
+        # Reads a Lake revision-map URL for the published-base check (`_base_cache_ready`). None (the
+        # fixtures, native sources) leaves the check off; the service passes `revision_map_published`.
+        # Per base: (covering revision or None, checked at, detail); a miss is probed again after
+        # `BASE_CACHE_MISS_SECONDS`.
         self.revision_map_probe = revision_map_probe
         self._base_cache: dict[str, tuple[str | None, float, str]] = {}
 
@@ -772,6 +1169,16 @@ class Controller:
         if key not in DEFAULT_SETTINGS:
             raise ControllerError("unknown-setting", key)
         return self.store.get_setting(key, DEFAULT_SETTINGS[key])
+
+    def lean_budget(self) -> dict[str, int]:
+        """The repair workers' host-wide Lean job budget settings, as claims and renewals carry them
+        (`repair_lean_budget.settings`)."""
+        return {
+            "critical_jobs": int(self.setting("critical_lean_jobs")),
+            "host_jobs": int(self.setting("repair_lean_job_budget")),
+        }
+
+    retired_settings = RETIRED_SETTINGS
 
     def effective_settings(self) -> dict[str, Any]:
         return {key: self.setting(key) for key in DEFAULT_SETTINGS}
@@ -783,6 +1190,9 @@ class Controller:
         store then only records the actor, when it held no value for the key or the value was a
         configuration seed, so an operator's explicit choice is not replaced by a later seed."""
         with self._lock:
+            if key in RETIRED_SETTINGS:
+                self.log.info("ignoring retired setting %s", key)
+                return self.effective_settings()
             if key not in DEFAULT_SETTINGS:
                 raise ControllerError("unknown-setting", key)
             expected = DEFAULT_SETTINGS[key]
@@ -797,6 +1207,8 @@ class Controller:
                     raise ControllerError("bad-setting-value", f"{key} must be a list of strings")
             elif not isinstance(value, type(expected)):
                 raise ControllerError("bad-setting-value", f"{key} must be a {type(expected).__name__}")
+            if key == "sprint_label" and value != value.strip():
+                raise ControllerError("bad-setting-value", f"{key} must be a label name without surrounding spaces")
             if key == "admission_evidence_mode":
                 from .admission_evidence import MODES
 
@@ -809,18 +1221,27 @@ class Controller:
                 if record is None or (record["actor"] == SEED_ACTOR and actor != SEED_ACTOR):
                     self.store.set_setting(key, value, actor, now)
                 return self.effective_settings()
+            dissolved: list[int] = []
             with self.store.transaction():
                 self.store.set_setting(key, value, actor, now)
                 self.store.journal(now, "setting", key=key, value=value, actor=actor)
+                if key == "sprint_label" and value:
+                    # One transaction: the sprint never starts with the open batches still in place.
+                    dissolved = self._dissolve_open_batches(actor, now)
+                    self.store.journal(now, "sprint-started", label=value, actor=actor, dissolved=dissolved)
                 if key == "publication_enabled" and value and not previous:
                     self._republish_retained_refs(now)
                 if (
-                    key == "forgejo_admission_enabled"
-                    and value
+                    (key == "forgejo_admission_enabled" and value or key == "forgejo_admission_requires_build")
                     and self.mixed is not None
                     and self.mixed.poller is not None
                 ):
+                    # Unaccepted Forgejo work was judged under the old rules: judge it again.
                     self.mixed.poller.admission_changed()
+            for batch_id in dissolved:
+                self._cancel_superseded_runs(batch_id, now, reason="batch removed (sprint-evicted)")
+            if key == "sprint_label" and value:
+                self._request_label_refresh()
             self._wake.set()
             self._refresh_snapshot()
             return self.effective_settings()
@@ -830,6 +1251,8 @@ class Controller:
         for the key, or when the stored value was itself written by `actor` and differs; a value an
         operator set (any other actor) is kept. Returns whether the seed was written."""
         with self._lock:
+            if key in RETIRED_SETTINGS:
+                return False
             if key not in DEFAULT_SETTINGS:
                 raise ControllerError("unknown-setting", key)
             record = self.store.setting_record(key)
@@ -843,6 +1266,9 @@ class Controller:
 
     def _set_state(self, key: str, value: Any) -> None:
         self.store.set_setting(f"state:{key}", value, "controller", self.clock())
+
+    def _clear_state(self, key: str) -> None:
+        self.store.execute("DELETE FROM settings WHERE key=?", (f"state:{key}",))
 
     def _count(self, counter: str, by: int = 1) -> None:
         counters = self._state("counters", {})
@@ -904,6 +1330,21 @@ class Controller:
             wanted = [(self.batch_ref(batch["id"], batch["version"]), batch["tip"])]
             for member in self._members(batch["id"]):
                 wanted.append((self.input_ref(member["number"], member["accepted_head"]), member["accepted_head"]))
+            for task in self.store.rows(
+                "tasks", {"batch_id": batch["id"], "state": TASK_OPEN, "kind": TASK_PRE_REBASE}
+            ):
+                # The next batch's pre-rebased chain a pre-rebase behind it is made onto, which its worker fetches.
+                ahead = self._behind_next_of(task)
+                if ahead is not None:
+                    wanted.append((self.pre_rebased_ref(ahead, task["onto"]), task["onto"]))
+            for task in self.store.rows(
+                "tasks", {"batch_id": batch["id"], "state": TASK_OPEN, "kind": TASK_REBASE_CONFLICT}
+            ):
+                # The unused pre-rebase a head-time rebase names (`_pre_rebased_chain`), which its worker fetches.
+                for diagnostic in loads(task["diagnostics"], []):
+                    if isinstance(diagnostic, dict) and diagnostic.get("kind") == "pre_rebased_chain":
+                        tip = diagnostic["tip"]
+                        wanted.append((self.pre_rebased_ref(batch["id"], tip), tip))
             for ref, sha in wanted:
                 key = f"retain:{ref}:{sha}"
                 if self.store.row("outbox", {"key": key}) is not None or self._local_ref(ref) != sha:
@@ -1172,6 +1613,7 @@ class Controller:
             if not self._fetch_head(pr, head_sha):
                 return {"accepted": False, "reason": "head-unavailable", "input": None}
             no_repair = self._carries_no_repair(getattr(pull, "labels", None))
+            labels = sorted({str(label).lower() for label in getattr(pull, "labels", None) or ()})
             ref = self.input_ref(pr, head_sha)
             with self.store.transaction():
                 if existing is not None and existing["state"] in (INPUT_WAITING, INPUT_RESERVED):
@@ -1179,6 +1621,7 @@ class Controller:
                     self.store.update(
                         "inputs", {"id": existing["id"]}, state=INPUT_CANCELLED, reason="superseded-by-new-approval"
                     )
+                    self._status_notice(existing, "withdrawn")
                 self._retain(ref, head_sha)
                 input_id = self.store.insert(
                     "inputs",
@@ -1196,6 +1639,7 @@ class Controller:
                     approved_at=approved_at if approved_at is not None else now,
                     retained_ref=ref,
                     no_repair=int(no_repair),
+                    labels=dumps(labels),
                 )
                 if self.admission is not None and (evidence or {}).get("kind") != "admission_policy":
                     self.admission.accept_manual(pr, head_sha)
@@ -1210,6 +1654,8 @@ class Controller:
                 )
                 if no_repair:
                     self._count("no_repair_opt_outs")
+                if (evidence or {}).get("kind") in HUMAN_NOTICE_KINDS:
+                    self._status_notice({"id": input_id, "number": pr}, "approved")
             self._wake.set()
             self._refresh_snapshot()
             return {"accepted": True, "reason": "approved", "input": self.store.row("inputs", {"id": input_id})}
@@ -1371,14 +1817,74 @@ class Controller:
         )
 
     def unapprove(self, repo: str, pr: int, actor: str = "", *, head_sha: str = "") -> dict[str, Any]:
-        """`bors r-`: a waiting input is withdrawn; a batch member is not (membership is fixed)."""
+        """Withdraw a waiting input; a batch member is not withdrawn here. A person's `bors r-` comes
+        through `withdraw_by_command`, which can also take a member out of an unsealed batch."""
         return self._withdraw(repo, pr, "unapproved", actor, head_sha=head_sha)
 
     def cancel(self, repo: str, pr: int, actor: str = "", *, head_sha: str = "") -> dict[str, Any]:
         """`bors cancel`: the same as `unapprove`; the head is never cancelled."""
         return self._withdraw(repo, pr, "cancelled", actor, head_sha=head_sha)
 
-    def _withdraw(self, repo: str, pr: int, reason: str, actor: str, *, head_sha: str = "") -> dict[str, Any]:
+    def withdraw_by_command(
+        self, repo: str, pr: int, actor: str = "", *, kind: str = "unapprove", head_sha: str = ""
+    ) -> dict[str, Any]:
+        """A person's `r-` or `cancel` (`commands.run_comment`; decision 263 Q3): as `unapprove` or
+        `cancel`, and a member of an open, unsealed, unclaimed batch also leaves that batch, rebuilt
+        without it as the main-integration take-out rebuilds one (`main_integration.replay_without`).
+        A member of the head, a sealed or emergency batch, or one being prepared stays (`member`, with
+        `why`: `sealed`, `claimed`, `edited`, `emergency`, `moved` or `conflict: ...`)."""
+        reason = "cancelled" if kind == "cancel" else "unapproved"
+        return self._withdraw(repo, pr, reason, actor, head_sha=head_sha, remove_member=True)
+
+    def _remove_member_by_command(self, current: dict[str, Any], reason: str, actor: str, now: float) -> str:
+        """Take an inserted input out of its batch for `withdraw_by_command`; `removed` or why not."""
+        from .main_integration import _edited, replay_without
+
+        batch = self.store.row("batches", {"id": current["batch_id"]})
+        member = next(
+            (m for m in self._members(current["batch_id"]) if m["input_id"] == current["id"] and not m["withdrawn"]),
+            None,
+        )
+        if batch is None or member is None:
+            return "moved"
+        if batch["state"] != BATCH_OPEN or batch["sealed"]:
+            return "sealed"
+        if batch["urgent"] == URGENT_EMERGENCY or self._displaced(batch, member):
+            return "emergency"
+        if self._active_claims(batch["id"]):
+            return "claimed"
+        if _edited(batch, member):
+            return "edited"
+
+        def apply(version, tip):
+            self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
+            if self.admission is not None:
+                self.admission.withdraw(current["number"], current["head_sha"])
+            self.store.journal(
+                now,
+                "withdrawn",
+                batch["id"],
+                number=current["number"],
+                reason=reason,
+                actor=actor,
+                member_id=member["id"],
+                version=version,
+                tip=tip,
+            )
+            label = self.setting("membership_label")
+            if label and self.setting("publication_enabled"):
+                self._enqueue(
+                    "labels",
+                    f"withdrawn-labels:{current['id']}",
+                    {"number": current["number"], "add": [], "remove": [label], "input_id": current["id"]},
+                )
+            self._status_notice(current, "withdrawn")
+
+        return replay_without(self, batch, member, now, reason, apply)
+
+    def _withdraw(
+        self, repo: str, pr: int, reason: str, actor: str, *, head_sha: str = "", remove_member: bool = False
+    ) -> dict[str, Any]:
         with self._lock:
             self._check_repo(repo)
             pr = self._source_number(repo, pr)
@@ -1395,19 +1901,43 @@ class Controller:
                     if current is not None and current["state"] in (INPUT_WAITING, INPUT_RESERVED):
                         self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
                         self.store.journal(now, "withdrawn", number=pr, reason=reason, actor=actor)
+                        self._status_notice(current, "withdrawn")
                         self._refresh_snapshot()
-                        return {"withdrawn": True, "reason": reason}
+                        return {"withdrawn": True, "reason": reason, "head": current["head_sha"]}
             if current is None or current["state"] in (INPUT_LANDED, INPUT_CANCELLED):
                 self._drop_missing_source(current, reason, now)
                 return {"withdrawn": False, "reason": "not-waiting"}
             if current["state"] == INPUT_INSERTED:
-                self.store.journal(now, "withdrawal-refused", number=pr, reason=reason, actor=actor)
-                return {"withdrawn": False, "reason": "member"}
+                why = self._remove_member_by_command(current, reason, actor, now) if remove_member else "sealed"
+                if why == "removed":
+                    self._refresh_snapshot()
+                    return {
+                        "withdrawn": True,
+                        "reason": reason,
+                        "head": current["head_sha"],
+                        "batch_id": current["batch_id"],
+                    }
+                self.store.journal(
+                    now,
+                    "withdrawal-refused",
+                    number=pr,
+                    reason=reason,
+                    actor=actor,
+                    **({"why": why[:200]} if remove_member else {}),
+                )
+                return {
+                    "withdrawn": False,
+                    "reason": "member",
+                    "batch_id": current["batch_id"],
+                    "head": current["head_sha"],
+                    "why": why,
+                }
             with self.store.transaction():
                 self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
                 self.store.journal(now, "withdrawn", number=pr, reason=reason, actor=actor)
+                self._status_notice(current, "withdrawn")
             self._refresh_snapshot()
-            return {"withdrawn": True, "reason": reason}
+            return {"withdrawn": True, "reason": reason, "head": current["head_sha"]}
 
     def _drop_missing_source(self, current: dict[str, Any] | None, reason: str, now: float) -> None:
         """A withdrawal of a PR its `missing-source` refusal left cancelled: the refusal is no longer the
@@ -1430,6 +1960,76 @@ class Controller:
             self.store.update("inputs", {"id": current["id"]}, priority=priority)
             self._refresh_snapshot()
             return {"changed": True, "priority": priority}
+
+    def record_seeded_outputs(
+        self,
+        batch_id: int,
+        revision: str,
+        operator: str,
+        *,
+        toolchain: str = "",
+        artifacts: int = 0,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """An operator published a verified build's outputs to the repair cache under `revision` for batch
+        `batch_id` (`tauceti-queue seed-outputs`, decision 298): list `revision` for the batch's repair
+        tasks (`_warm_revs`) and CI dispatches (`_repair_outputs_revs`). The seed is recorded with who
+        made it and journaled. Seeded outputs never give an attestation's pool clean provenance
+        (`_pool_problem`): they were built outside any worker's batch pool."""
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            return {"seeded": False, "reason": "revision must be a full commit SHA"}
+        if not operator:
+            return {"seeded": False, "reason": "the operator is unknown"}
+        with self._lock:
+            batch = self.store.row("batches", {"id": batch_id})
+            if batch is None or batch.get("repository", self.repository) != self.repository:
+                return {"seeded": False, "reason": f"no batch {batch_id}"}
+            if batch["state"] in (BATCH_LANDED, BATCH_REMOVED):
+                return {"seeded": False, "reason": f"batch {batch_id} is {batch['state']}"}
+            # A revision a worker published (its own outputs, possibly with clean provenance) or a batch
+            # reached is never replaced by an operator's: seed only the operator's own commit.
+            if self.store.row("output_provenance", {"tip": revision}) is not None or self.store.row(
+                "batch_tips", {"tip": revision}
+            ):
+                return {"seeded": False, "reason": f"{revision[:12]} is a batch's tip or a worker's published revision"}
+            now = self.clock()
+            existing = self.store.row("seeded_outputs", {"batch_id": batch_id, "revision": revision})
+            with self.store.transaction():
+                if existing is None:
+                    self.store.insert(
+                        "seeded_outputs",
+                        batch_id=batch_id,
+                        revision=revision,
+                        operator=operator,
+                        toolchain=str(toolchain)[:200],
+                        artifacts=int(artifacts),
+                        note=str(note)[:2000],
+                        recorded_at=now,
+                    )
+                self.store.journal(
+                    now,
+                    "outputs-seeded",
+                    batch_id,
+                    revision=revision,
+                    actor=operator,
+                    artifacts=int(artifacts),
+                    repeated=existing is not None,
+                )
+            self._wake.set()
+            return {
+                "seeded": True,
+                "batch_id": batch_id,
+                "revision": revision,
+                "operator": operator,
+                "repeated": existing is not None,
+            }
+
+    def _seeded_revs(self, batch_id: int) -> list[str]:
+        """The revisions operators seeded for batch `batch_id`, newest first (`record_seeded_outputs`)."""
+        return [
+            row["revision"]
+            for row in self.store.rows("seeded_outputs", {"batch_id": batch_id}, order="recorded_at DESC, id DESC")
+        ]
 
     def mark_urgent(self, repo: str, pr: int, actor: str) -> dict[str, Any]:
         """The operator's urgent lane: the PR is drawn next and its batch seals as soon as the head lands."""
@@ -1651,12 +2251,23 @@ class Controller:
         if current is None:
             return
         if action in ("labeled", "unlabeled"):
+            if isinstance(pull.get("labels"), list):
+                self.observe_labels(
+                    number,
+                    [label.get("name") if isinstance(label, dict) else label for label in pull["labels"]],
+                )
             self._blocking_label_event(current, payload, now)
             if self._no_repair_event(current, payload, now):
                 return
         if current["state"] == INPUT_INSERTED:
             # Scenario 21: closing, relabelling, re-reviewing a member changes nothing; the content lands.
             self.store.journal(now, "member-event-ignored", number=number, action=action, batch_id=current["batch_id"])
+            moved = (pull.get("head") or {}).get("sha")
+            if action == "synchronize" and moved and self._status_notices_on():
+                # A push does not land with the batch: say so on the status comment (and stop saying
+                # so if the branch is pushed back to the accepted head).
+                self._set_state(f"member_head_moved:{current['id']}", None if moved == current["head_sha"] else moved)
+                self._status_notice(current, f"moved:{moved}:{now}")
             return
         if current["state"] == INPUT_CANCELLED and current["reason"] in ("missing-source", MISSING_SOURCE_RECHECK):
             # A refusal `_recheck_missing_sources` would re-admit no longer stands for the PR as it is.
@@ -1672,14 +2283,17 @@ class Controller:
             reason = "merged-externally" if pull.get("merged") else "closed"
             self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason=reason)
             self.store.journal(now, "withdrawn", number=number, reason=reason)
+            self._status_notice(current, "withdrawn")
         elif action == "synchronize":
             new_head = (pull.get("head") or {}).get("sha")
             if new_head and new_head != current["head_sha"]:
                 self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason="head-changed")
                 self.store.journal(now, "withdrawn", number=number, reason="head-changed", head=new_head)
+                self._status_notice(current, "withdrawn")
         elif action == "converted_to_draft":
             self.store.update("inputs", {"id": current["id"]}, state=INPUT_CANCELLED, reason="draft")
             self.store.journal(now, "withdrawn", number=number, reason="draft")
+            self._status_notice(current, "withdrawn")
 
     def _blocking_label_event(self, current: dict[str, Any], payload: dict[str, Any], now: float) -> None:
         """A `labeled`/`unlabeled` delivery refreshes a live input's `blocked_labels`: from the delivery's
@@ -1790,6 +2404,12 @@ class Controller:
             or (payload.get("check_suite") or {}).get("head_sha")
             or (payload.get("workflow_run") or {}).get("head_sha")
         )
+        if sha:
+            # An early run (`_early_staging`) is observed as promptly as the head's own.
+            self.store.execute(
+                "UPDATE ci_attempts SET needs_observation=1 WHERE early=? AND outcome=? AND head_sha=?",
+                (EARLY_PENDING, OUTCOME_PENDING, sha),
+            )
         head = self._head()
         if head is None:
             return
@@ -1985,7 +2605,10 @@ class Controller:
                 return None
             concurrency = int(self.setting("repair_concurrency"))
             claimable = [
-                pair for pair in self._claimable_tasks() if not self._stall_holds(pair[0], now, worker_revision)
+                pair
+                for pair in self._claimable_tasks()
+                if not self._stall_holds(pair[0], now, worker_revision)
+                and not self._stalled_head_holds(pair[0], pair[1], now)
             ]
             if not mixed_capable:
                 claimable = [
@@ -2041,7 +2664,7 @@ class Controller:
                     **({"worker_revision": worker_revision} if worker_revision else {}),
                 )
                 stall = self._repair_stalls().get(str(task["id"]))
-                if stall is not None:
+                if stall is not None and stall.get("source") != "releases":  # a release stall never holds
                     self.store.journal(
                         now,
                         "repair-stall-claimed",
@@ -2063,7 +2686,8 @@ class Controller:
         task kind's: an evicted batch's retained repair is background work, ahead of the other kinds
         by priority. Selection and insertion of the claim share the controller lock; concurrent
         requests cannot select the same batch. When the background slots are full, the next head's
-        unclaimed `pre_rebase` takes the slot of the newest own-base preparation of a later batch.
+        unclaimed `pre_rebase`, or its unclaimed preparation of the pre-rebased chain, takes the slot of
+        the newest own-base preparation of a later batch.
         """
         active = self._active_task_claims()
         held_batches = {claim["batch_id"] for claim in active}
@@ -2079,15 +2703,31 @@ class Controller:
                 if batch["id"] != head_id:
                     return task, batch
             return None
-        # Pre-rebase first: the next head's pre-rebase is on the way to staging, a later batch's
-        # own-base preparation is not. When the background slots are full, the newest such
+        # Pre-rebase first: the next head's pre-rebase (or the preparation of its pre-rebased chain) is
+        # on the way to staging, a later batch's own-base preparation is not. When the background slots are full, the newest such
         # preparation gives its slot to the pre-rebase: the claims do not grow, so the capacity kept
         # for head work stays available.
         successor = self._open_batch()
         if successor is None:
             return None
+        # The batch behind the next one, when it is pre-rebased onto the next batch's pre-rebased chain
+        # (decision 294): that pre-rebase is on the critical path too, after the next head's own work.
+        overlap = self._pre_rebase_overlap()
+        behind = overlap[1] if overlap is not None and overlap[0]["id"] == successor["id"] else None
         pre_rebase = next(
-            (pair for pair in unheld if pair[1]["id"] == successor["id"] and pair[0]["kind"] == TASK_PRE_REBASE),
+            (
+                pair
+                for pair in unheld
+                if pair[1]["id"] == successor["id"]
+                and (pair[0]["kind"] == TASK_PRE_REBASE or self._pre_rebased_prepare(pair[0]))
+            ),
+            None,
+        ) or next(
+            (
+                pair
+                for pair in unheld
+                if behind is not None and pair[1]["id"] == behind["id"] and pair[0]["kind"] == TASK_PRE_REBASE
+            ),
             None,
         )
         if pre_rebase is None:
@@ -2096,7 +2736,7 @@ class Controller:
             claim
             for claim in background
             if claim["operation"] == f"task:{TASK_PREPARE}"
-            and claim["batch_id"] != successor["id"]
+            and claim["batch_id"] not in (successor["id"], pre_rebase[1]["id"])
             and (self.store.row("tasks", {"id": claim["task_id"]}) or {}).get("pre_rebase_source") is None
         ]
         if not preparations:
@@ -2107,7 +2747,7 @@ class Controller:
         self.store.journal(
             now,
             "pre-rebase-first",
-            successor["id"],
+            pre_rebase[1]["id"],
             task_id=pre_rebase[0]["id"],
             superseded_batch=newest["batch_id"],
             superseded_task=newest["task_id"],
@@ -2123,8 +2763,11 @@ class Controller:
         (`open` for `prepare`, `head` otherwise), with their batch, by kind priority then age. A
         `pre_rebase` task instead needs its batch open with the task's chain as a prefix and the head's
         tip unchanged (`_pre_rebase_task_current`): insertion may append to the batch meanwhile; a
-        `prepare` task of the pre-rebased chain likewise (`_pre_rebased_prepare_current`)."""
+        `prepare` task of the pre-rebased chain likewise (`_pre_rebased_prepare_current`). No own-base
+        preparation and no open batch's rebase onto `main` is offered while the critical prepare is
+        claimed or about to be (`_prepare_open_batches`)."""
         found = []
+        critical = None
         for task in self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN}):
             try:
                 self._task_binding(task)
@@ -2138,11 +2781,22 @@ class Controller:
                     found.append((task, batch))
                 continue
             if self._pre_rebased_prepare(task):
-                if self._pre_rebased_prepare_current(task, batch):
+                # An offer made while the head's CI ran is not newly claimed once it passed (`_head_landing`);
+                # an owner already holding it finishes.
+                if (
+                    self._pre_rebased_prepare_current(task, batch)
+                    and not (task["onto"] == (self._head() or {}).get("tip") and self._head_landing(self._head()))
+                    and not self._ref_publishing(self.pre_rebased_ref(task["batch_id"], task["tip"]), task["tip"])
+                ):
                     found.append((task, batch))
                 continue
             if self._stale_prepare(task):
                 continue  # superseded on the next pass; never started on a base `main` has moved past
+            if task["kind"] == TASK_PREPARE or self._open_rebase_current(task, batch):
+                if critical is None:
+                    critical = self._critical_prepare() or {}
+                if critical:
+                    continue  # waits until the next head's preparation is no longer open
             if task["kind"] != TASK_PREPARE and self._evicted_task_current(task, batch):
                 found.append((task, batch))
                 continue
@@ -2157,13 +2811,24 @@ class Controller:
             found.append((task, batch))
         found.sort(
             key=lambda pair: (
-                TASK_PRIORITY.get(pair[0]["kind"], 0),
+                # The next head's pre-rebased preparation ranks with its pre-rebase: both are on the way
+                # to staging, ahead of every later batch's own-base preparation (decision 174).
+                TASK_PRIORITY[TASK_PRE_REBASE]
+                if self._pre_rebased_prepare(pair[0])
+                else TASK_PRIORITY.get(pair[0]["kind"], 0),
                 not pair[1]["sealed"],
                 pair[0]["created_at"],
                 pair[0]["id"],
             )
         )
         return found
+
+    def _ref_publishing(self, ref: str, sha: str) -> bool:
+        """`_retain` queued `ref` at `sha` for GitHub and the push has not succeeded yet. A worker fetches
+        a pre-rebased preparation's chain from that ref, so the task is not offered before it is there
+        (decision 330: it can now be created while a head's CI send keeps the pass busy for minutes)."""
+        entry = self.store.row("outbox", {"key": f"retain:{ref}:{sha}"})
+        return entry is not None and entry["state"] == "pending"
 
     def _active_task_claims(self) -> list[dict[str, Any]]:
         """Every worker's live task claim, on any batch: what `repair_concurrency` bounds."""
@@ -2214,13 +2879,16 @@ class Controller:
                     del self._renewal_waiters[claim_token]
                     self._renewing.pop(claim_token, None)
 
-    def release_task(self, task_id: int, claim_token: str, reason: str, error: str = "", *, source_access=None) -> None:
+    def release_task(
+        self, task_id: int, claim_token: str, reason: str, error: str = "", *, source_access=None, notes=None
+    ) -> None:
         """A worker gives a task back. Reason `inference_unavailable` counts toward the inference hold.
 
         A `prepare` task released as `prepared_clean` (its batch built without an error, so there was
         nothing to repair) records the batch version as prepared; one released after the agent or the
         push failed is resolved as `failed` and not offered again at that version. Any other release
-        leaves the task open for the next claim, as for the head's tasks.
+        leaves the task open for the next claim, as for the head's tasks. `notes` may carry the worker's
+        `attestation` of a clean preparation (decision 200).
         """
         with self._lock.priority():
             now = self.clock()
@@ -2234,8 +2902,24 @@ class Controller:
                 self.store.journal(now, "released", claim["batch_id"], task_id=task_id, reason=reason, error=error)
                 if stale_policy and task["state"] == TASK_OPEN:
                     self._replace_stale_source_task(task, now)
+                elif task is not None and task["state"] == TASK_OPEN and self._proactive_check(task):
+                    # One try per head version: staging stays the authority, and a check that could not
+                    # finish is not offered again (decision 174, step 4).
+                    self.store.update(
+                        "tasks",
+                        {"id": task_id},
+                        state=TASK_SUPERSEDED,
+                        resolved_at=now,
+                        resolution="parallel-check-released",
+                    )
+                    self._count("parallel_checks_released")
+                    self.store.journal(
+                        now, "parallel-check-finished", claim["batch_id"], task_id=task_id, released=reason
+                    )
+                elif task is not None and task["kind"] != TASK_PREPARE and task["state"] == TASK_OPEN:
+                    self._observe_repair_release(task, claim["batch_id"], reason, error, now)
                 elif task is not None and task["kind"] == TASK_PREPARE and task["state"] == TASK_OPEN:
-                    self._settle_prepare_release(task, reason, now)
+                    self._settle_prepare_release(task, reason, now, notes)
                     if reason == PREPARE_CLEAN_REASON:
                         settled = self.store.row("tasks", {"id": task_id}) or {}
                         knowledge = next(
@@ -2260,10 +2944,10 @@ class Controller:
                 self.report_inference(claim["worker"], False, error)
             self._wake.set()
 
-    def _settle_prepare_release(self, task: dict[str, Any], reason: str, now: float) -> None:
+    def _settle_prepare_release(self, task: dict[str, Any], reason: str, now: float, notes: Any = None) -> None:
         batch = self.store.row("batches", {"id": task["batch_id"]})
         if self._pre_rebased_prepare(task):
-            self._settle_pre_rebased_release(task, batch, reason, now)
+            self._settle_pre_rebased_release(task, batch, reason, now, notes)
             return
         current = batch is not None and batch["state"] == BATCH_OPEN and batch["version"] == task["batch_version"]
         if reason == PREPARE_CLEAN_REASON:
@@ -2429,6 +3113,35 @@ class Controller:
                     for m in edited_no_repair
                 ]
                 return reject("no-repair-edited", violations)
+            scope_supported = True
+            if (
+                self.mixed is not None
+                and self.mixed.mode == "admit"
+                and self._candidate_coordinator(batch_id=batch["id"]) is not None
+            ):
+                try:
+                    scope_supported = self._scope_supported(task["onto"], tip_sha, self._batch_grants(batch))
+                except chain.ChainError as error:
+                    # Unknown rather than refused: the worker may submit the same tip again.
+                    self.log.warning("scope of task %s submission %s could not be read: %s", task_id, tip_sha, error)
+                    return reject("scope-unavailable")
+            if not scope_supported:
+                # Source-candidate CI would refuse this chain's scope, and promotion would refuse it too
+                # (`MixedCandidateCI.verify_promotion`), holding the head: refuse it here instead.
+                self._count("chain_validation_failures")
+                violations = [
+                    chain.Violation(
+                        "source-ci-scope",
+                        "the chain changes files outside the native path policy, which a batch with a "
+                        "Forgejo member cannot land: leave control files (`.github/`, the lakefile, "
+                        "scripts and other files outside the project's sources) as the members have them; "
+                        "only a member a repository admin approved may change them, exactly as approved",
+                    )
+                ]
+                self.store.journal(
+                    now, "chain-invalid", batch["id"], task_id=task_id, violations=[v.to_dict() for v in violations]
+                )
+                return reject("invalid-chain", violations)
             knowledge = next(
                 (d for d in loads(task["diagnostics"], []) if d.get("kind") == "admission_predictions"), {}
             )
@@ -2489,7 +3202,7 @@ class Controller:
                 if not (
                     self._can_checkpoint_repair(task)
                     and isinstance(findings, list)
-                    and 0 < len(findings) <= 20
+                    and 0 < len(findings) <= CHECKPOINT_FINDINGS
                     and all(
                         isinstance(finding, dict)
                         and finding.get("kind") in ("audit", "lint")
@@ -2502,10 +3215,18 @@ class Controller:
                 with self.store.transaction():
                     result = reject(REPAIR_CHECKPOINT)
                     self._release_claim(claim, REPAIR_CHECKPOINT, now)
-                    self._observe_repair_stall(task, batch, tip_sha, notes if isinstance(notes, dict) else {}, now)
+                    if task["kind"] == TASK_PREPARE:
+                        # A preparation's rounds are spent: it fails as an `agent_failed` release would, and
+                        # its chain and findings wait for the head's repair task (`_prepare_handoff`).
+                        self._settle_prepare_release(task, "agent_failed", now, notes)
+                        self._count("prepare_handoffs_retained")
+                    else:
+                        self._observe_repair_stall(task, batch, tip_sha, notes if isinstance(notes, dict) else {}, now)
                 self._wake.set()
                 return result
-            if tip_sha == task["tip"] and knowledge.get("was_proactive"):
+            if tip_sha == task["tip"] and (
+                knowledge.get("was_proactive") or (self._parallel_check(task) or {}).get("was_proactive")
+            ):
                 self._release_claim(claim, "source-failure-refresh", now)
                 return reject(
                     "claim-superseded",
@@ -2628,6 +3349,10 @@ class Controller:
                             member["no_repair"]
                             and not member["withdrawn"]
                             and not chain.landed_commit(landed, member["source_pr"])
+                            # Removed under the module-time limit: withdrawn below, not a problem anticipated.
+                            and not (
+                                self._module_limit(outcome.explanation) and self.setting("withdraw_emptied_at_adoption")
+                            )
                         ):
                             self.store.update("members", {"id": member["id"]}, **values)
                             self._anticipate(batch, dict(member, **values), outcome.explanation.strip(), now)
@@ -2673,8 +3398,11 @@ class Controller:
                 version=version,
                 base=task["onto"],
                 tip=tip_sha,
+                verified_tip=tip_sha if self._locally_verified(worker_notes, tip_sha) else None,
+                attestation=self._notes_attestation(worker_notes, tip_sha),
                 **prepared,
             )
+            self._record_provenance(worker_notes, tip_sha, batch["id"], now)
             self._record_tip(batch["id"], version, tip_sha, now)
             self.store.update(
                 "tasks",
@@ -2986,6 +3714,10 @@ class Controller:
             "canonical_branch": self.canonical_branch,
             "claim_id": claim_id,
         }
+        if self._canonical:
+            # Decision 200: the worker's checks take their TauCetiTools pin and policy files from this
+            # commit, as staging takes them from `main`, not from the candidate.
+            extra["policy_commit"] = self._canonical
         if loads(task.get("task_binding"), {}).get("schema") == "tauceti-queue.mixed-task/v1":
             if self.mixed is None:
                 raise TaskError("source-disabled", "mixed task requires its enrolled sources")
@@ -2996,15 +3728,21 @@ class Controller:
             extra["can_checkpoint_repair"] = True
             checkpoint = self.store.row(
                 "submissions", {"task_id": task["id"], "reason": REPAIR_CHECKPOINT}, order="id DESC"
-            )
+            ) or self._prepare_handoff(task, batch)
             if checkpoint is not None:
                 tip = checkpoint["tip"]
-                extra["repair_checkpoint"] = {
-                    "tip": tip,
-                    "diagnostics": loads(checkpoint["worker_notes"])["repair_checkpoint"],
-                }
+                extra["repair_checkpoint"] = self._checkpoint_record(checkpoint)
                 refs.append(checkpoint["retained_ref"])
                 warm_revs = list(dict.fromkeys([tip, *warm_revs]))
+        extra["lean_budget"] = self.lean_budget()
+        if task["kind"] == TASK_PREPARE:
+            extra["whole_library_checks"] = bool(self.setting("prepare_whole_library_checks"))
+            extra["module_time_limits"] = {
+                "new_seconds": int(self.setting("module_time_new_limit_seconds")),
+                "slowdown_percent": int(self.setting("module_time_slowdown_percent")),
+                "slowdown_seconds": int(self.setting("module_time_slowdown_seconds")),
+                "queue_factor_percent": int(self.setting("module_time_queue_factor_percent")),
+            }
         if task["kind"] in BACKGROUND_TASKS or batch["state"] == BATCH_OPEN:
             extra["renew_after"] = HANDOFF_RENEW_SECONDS
             extra["background"] = True  # work for a later batch: its builds yield the CPU to the head's
@@ -3024,8 +3762,16 @@ class Controller:
                 refs.insert(2, self.batch_ref(ahead["id"], ahead["version"]))
         if task["kind"] == TASK_PRE_REBASE:
             ahead = self._head()
+            behind_next = self._behind_next_of(task)
             if ahead is not None and ahead["tip"] == task["onto"]:
                 refs.insert(1, self.batch_ref(ahead["id"], ahead["version"]))  # where `onto` is fetched from
+            elif behind_next is not None:
+                # Made onto the next batch's pre-rebased chain (`_pre_rebase_behind_next`), retained there.
+                refs.insert(1, self.pre_rebased_ref(behind_next, task["onto"]))
+        if task["kind"] == TASK_REBASE_CONFLICT:
+            for diagnostic in loads(task["diagnostics"], []):
+                if isinstance(diagnostic, dict) and diagnostic.get("kind") == "pre_rebased_chain":
+                    refs.append(self.pre_rebased_ref(batch["id"], diagnostic["tip"]))  # its resolutions
         if self.candidate_ci is not None and getattr(self.source, "task_git_transport", None) == NATIVE_GIT_REFS:
             refs = [native_retained_ref(ref) for ref in refs]
             members = [
@@ -3055,7 +3801,80 @@ class Controller:
         )
 
     def _can_checkpoint_repair(self, task: dict[str, Any]) -> bool:
-        return self.candidate_ci is None and task["kind"] in (TASK_REPAIR, TASK_REBASE_CONFLICT, TASK_PRE_REBASE)
+        # Not a `pre_rebase`: it resolves conflicts only (decision 153, S1) and has nothing to checkpoint.
+        # A `prepare` checkpoints only on its last round, and its checkpoint ends it: the chain goes to the
+        # head's repair task instead (`_prepare_handoff`).
+        return self.candidate_ci is None and task["kind"] in (TASK_REPAIR, TASK_REBASE_CONFLICT, TASK_PREPARE)
+
+    @staticmethod
+    def _checkpoint_record(checkpoint: dict[str, Any]) -> dict[str, Any]:
+        """A retained checkpoint as the worker's task carries it (`repair_checkpoint`): its tip and
+        findings, how many findings the worker left out of the list and the logs that hold them, and
+        the task that retained it."""
+        notes = loads(checkpoint["worker_notes"])
+        record: dict[str, Any] = {
+            "tip": checkpoint["tip"],
+            "diagnostics": notes["repair_checkpoint"],
+            "task_id": checkpoint["task_id"],
+        }
+        omitted = notes.get("repair_checkpoint_omitted")
+        if isinstance(omitted, dict) and type(omitted.get("count")) is int and omitted["count"] > 0:
+            logs = omitted.get("logs")
+            record["omitted"] = omitted["count"]
+            record["logs"] = [str(log)[:200] for log in logs[:10]] if isinstance(logs, list) else []
+        return record
+
+    def _prepare_handoff(self, task: dict[str, Any], batch: dict[str, Any]) -> dict[str, Any] | None:
+        """The checkpoint a failed preparation of the batch retained, for the head's `repair` task to
+        start from, else None. Only when the repair starts from the very chain that preparation started
+        from (the same `onto` and tip: no member came, went or was rebased since, and `main` did not move
+        under the head), and the retained chain still passes the checks a checkpoint of this task would
+        (`_checkpoint_valid`). Its own checkpoint, once it has one, replaces it."""
+        if task["kind"] != TASK_REPAIR or self.candidate_ci is not None:
+            return None
+        rows = self.store.query(
+            "SELECT s.* FROM submissions s JOIN tasks t ON t.id = s.task_id"
+            " WHERE t.batch_id = ? AND t.kind = ? AND t.resolution = 'failed' AND t.onto = ? AND t.tip = ?"
+            " AND s.reason = ? AND s.retained_ref != '' ORDER BY s.id DESC LIMIT 1",
+            (task["batch_id"], TASK_PREPARE, task["onto"], task["tip"], REPAIR_CHECKPOINT),
+        )
+        if not rows or not self._checkpoint_valid(task, batch, rows[0]["tip"]):
+            return None
+        return rows[0]
+
+    def _checkpoint_valid(self, task: dict[str, Any], batch: dict[str, Any], tip: str) -> bool:
+        """Whether `tip` passes, for `task`, the chain checks `submit_task` makes of a checkpoint: a
+        chain on the task's `onto` of its current members, a rewrite of its own chain, every edited
+        member explained, no member that opted out of repair edited, and, for a batch source-candidate
+        CI would build, a scope it supports."""
+        try:
+            if not chain.object_exists(self.clone, tip):
+                return False
+            members = self._task_members(task)
+            records = [self._chain_member(member) for member in members]
+            if not chain.validate(self.clone, task["onto"], tip, records).ok:
+                return False
+            comparison = chain.compare(self.clone, task["base"], task["tip"], task["onto"], tip)
+        except (chain.ChainError, subprocess.SubprocessError, OSError) as error:
+            self.log.warning("checkpoint %s for task %s could not be checked: %s", tip, task["id"], error)
+            return False
+        if not comparison.ok:
+            return False
+        if any(m.provenance == chain.EDITED and not m.explanation.strip() for m in comparison.members):
+            return False
+        if self._no_repair_edits(task, members, comparison):
+            return False
+        if (
+            self.mixed is not None
+            and self.mixed.mode == "admit"
+            and self._candidate_coordinator(batch_id=batch["id"]) is not None
+        ):
+            try:
+                return self._scope_supported(task["onto"], tip, self._batch_grants(batch))
+            except chain.ChainError as error:
+                self.log.warning("scope of checkpoint %s for task %s could not be read: %s", tip, task["id"], error)
+                return False
+        return True
 
     def _create_task(
         self,
@@ -3220,17 +4039,20 @@ class Controller:
 
     # --- the control-file lane ---------------------------------------------------------------------
 
-    def _control_lane_active(self) -> bool:
-        """Whether the control-file lane applies: on, with mixed sources admitted under GitHub primary
-        and no source-candidate CI for GitHub batches. Under Forgejo primary every batch goes through
-        source-candidate CI, which cannot authorize control files, so such a PR keeps waiting there."""
+    def _control_routing_active(self) -> bool:
+        """Whether control-file inputs are classified and routed: mixed sources admitted under GitHub
+        primary and no source-candidate CI for GitHub batches. Under Forgejo primary every batch goes
+        through source-candidate CI and lands on Forgejo first, so such a PR keeps waiting there."""
         return bool(
-            self.setting("control_lane_enabled")
-            and self.mixed is not None
+            self.mixed is not None
             and self.mixed.mode == "admit"
             and self.mixed.primary == "github"
             and self.candidate_ci is None
         )
+
+    def _control_lane_active(self) -> bool:
+        """Whether the control-file lane applies: `control_lane_enabled` and `_control_routing_active`."""
+        return bool(self.setting("control_lane_enabled") and self._control_routing_active())
 
     @staticmethod
     def _control_input(row: dict[str, Any]) -> bool:
@@ -3262,64 +4084,201 @@ class Controller:
             return None
         return batch
 
+    def _sprint_inputs(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """`rows` restricted, while sprint mode is on (`sprint_label`), to inputs whose PR carries the
+        sprint label; the others keep their approval and wait."""
+        label = self.setting("sprint_label").lower()
+        if not label:
+            return rows
+        return [row for row in rows if label in loads(row["labels"], [])]
+
+    def observe_labels(self, number: Any, labels: Sequence[Any]) -> None:
+        """Record a PR's current labels (from a discovery listing or a label event) on its live
+        input, as `inputs.labels`, which sprint mode reads (also for a member, should it be returned)."""
+        from .mixed_identity import source_record
+
+        names = dumps(sorted({str(label).lower() for label in labels}))
+        where = {
+            "repository": self.repository,
+            "state": [INPUT_WAITING, INPUT_RESERVED, INPUT_INSERTED],
+            "number": int(number),
+            "source_identity": source_record(number),
+        }
+        with self._lock:
+            for row in self.store.rows("inputs", where):
+                if row["labels"] != names:
+                    self.store.update("inputs", {"id": row["id"]}, labels=names)
+                    if self.setting("sprint_label"):
+                        self._wake.set()
+
+    def _request_label_refresh(self) -> None:
+        """Ask the GitHub and Forgejo discovery listings to run now, so `inputs.labels` is current."""
+        for poller in (self.admission, getattr(self.mixed, "poller", None)):
+            request = getattr(poller, "request_discovery", None)
+            if request is not None:
+                request()
+
     def _ordinary_waiting(self) -> list[dict[str, Any]]:
-        """`_waiting` without the inputs the active lane takes, which ordinary insertion never probes: a
-        GitHub input enters an ordinary batch only once it is classified as not a control-file change
-        (one approved while the tick ran is classified in the next)."""
-        rows = [row for row in self._waiting() if not self._label_blocked(row)]
+        """`_waiting` without the inputs ordinary insertion never probes. While control-file inputs are
+        routed, a GitHub input enters an ordinary batch only once it is classified (one approved while
+        the tick ran is classified in the next), so its admin grant is known when it is probed; with the
+        lane on, the lane takes every control-file input instead.
+
+        With the lane off, a control-file input is probed like any other: with a `_scope_grant` it may
+        share a batch with Forgejo members (decision 344); without one, a batch with a Forgejo member
+        refuses it (`source-ci-scope`) and it goes into a GitHub-only batch in its turn, whose GitHub CI
+        checks the admin approval of every restricted path."""
+        rows = self._sprint_inputs([row for row in self._waiting() if not self._label_blocked(row)])
         if not self.setting("forgejo_placement_enabled"):
             rows = [row for row in rows if not isinstance(row["number"], SourceNumber)]
-        if not self._control_lane_active():
+        if not self._control_routing_active():
             return rows
-        return [
-            row
-            for row in rows
-            if isinstance(row["number"], SourceNumber) or loads(row["evidence"], {}).get(CONTROL_EVIDENCE) is False
-        ]
+        lane = self._control_lane_active()
 
-    def _control_change(self, number: Any, head: str, canonical: str) -> bool | None:
-        """Whether a GitHub PR's own diff (its head against its merge base with `canonical`) leaves the
-        native path policy, the paths source-candidate CI refuses; None when that cannot be read now.
-        Run without the lock: it may fetch the head."""
+        def ordinary(row: dict[str, Any]) -> bool:
+            if isinstance(row["number"], SourceNumber):
+                return True
+            control = loads(row["evidence"], {}).get(CONTROL_EVIDENCE)
+            return control is False or (control is True and not lane)
+
+        return [row for row in rows if ordinary(row)]
+
+    def _control_change(self, number: Any, head: str, canonical: str) -> tuple[list[str] | None, str | None] | None:
+        """A GitHub PR's own paths outside the native path policy (its head against its merge base with
+        `canonical`), the paths source-candidate CI refuses without an admin grant, with that merge base;
+        the paths are None beyond `CONTROL_PATHS_LIMIT`, the merge base None when there is none (the
+        whole difference from `canonical` then counts). None when this cannot be read now. Run without
+        the lock: it may fetch the head."""
         if not self._fetch_head(number, head):
             return None
+        merge_base: str | None
         try:
-            base = chain.git(self.clone, "merge-base", canonical, head).strip()
+            merge_base = chain.git(self.clone, "merge-base", canonical, head).strip() or None
         except chain.ChainError:
-            base = canonical  # no merge base: the whole difference from `main` counts
+            merge_base = None
         try:
-            return not self.mixed.supports_candidate(base, head)
+            paths = self.mixed.restricted_paths(merge_base or canonical, head)
         except chain.ChainError as error:
             self.log.warning("control-file classification of #%s failed: %s", number, error)
             return None
+        return (paths if len(paths) <= CONTROL_PATHS_LIMIT else None), merge_base
 
     def _classify_control_inputs(self, now: float) -> None:
-        """Classify each waiting GitHub input once, before routing: a control-file change goes to the lane
-        and is never repaired (`inputs.no_repair`, durable, see `_no_repair_event`). An input row is one
-        accepted head (a push makes a new row), so the classification never needs to change."""
+        """Classify each waiting GitHub input once, before routing: a control-file change is never
+        repaired (`inputs.no_repair`, durable, see `_no_repair_event`) and goes to the lane, or with the
+        lane off to ordinary insertion (`_ordinary_waiting`). An input row is one accepted head (a push
+        makes a new row), so the classification never needs to change; one classified before its paths
+        were recorded is classified again."""
         canonical = self._canonical
-        if canonical is None or not self._control_lane_active():
+        if canonical is None or not self._control_routing_active():
             return
         for row in self._waiting():
-            if isinstance(row["number"], SourceNumber) or CONTROL_EVIDENCE in loads(row["evidence"], {}):
+            if isinstance(row["number"], SourceNumber):
+                continue
+            recorded = loads(row["evidence"], {})
+            if CONTROL_EVIDENCE in recorded and (recorded[CONTROL_EVIDENCE] is False or CONTROL_PATHS in recorded):
                 continue
             with self._lock.unlocked():
-                control = self._control_change(row["number"], row["head_sha"], canonical)
+                classified = self._control_change(row["number"], row["head_sha"], canonical)
             fresh = self.store.row("inputs", {"id": row["id"]})
             if fresh is None or fresh["state"] not in (INPUT_WAITING, INPUT_RESERVED):
                 continue
-            if control is None:
+            if classified is None:
                 if fresh["last_probe"] != CONTROL_UNCLASSIFIED:
                     self.store.update("inputs", {"id": row["id"]}, last_probe=CONTROL_UNCLASSIFIED)
                 continue
+            paths, merge_base = classified
+            control = paths is None or bool(paths)
             evidence = loads(fresh["evidence"], {})
+            first = CONTROL_EVIDENCE not in evidence
             evidence[CONTROL_EVIDENCE] = control
+            if control:
+                evidence[CONTROL_PATHS] = paths
+                evidence[CONTROL_MERGE_BASE] = merge_base
             with self.store.transaction():
                 self.store.update(
                     "inputs", {"id": row["id"]}, evidence=dumps(evidence), **({"no_repair": 1} if control else {})
                 )
-                if control:
+                if control and first:
                     self.store.journal(now, "control-classified", number=row["number"], head=row["head_sha"])
+
+    def _scope_grant(self, row: dict[str, Any], *, live_admin: bool = False) -> frozenset[str] | None:
+        """The paths outside the native path policy a repository admin's approval lets this GitHub input
+        carry into an ordinary batch (decision 344), or None. The approval must be recorded for the
+        input's own accepted head (`feeds._admin_scope`, the record the Bors feed and GitHub's scope
+        check read) and name the merge base its paths were classified against; lakefile changes are
+        never granted (`scope_grants.UNGRANTED_PATHS`). `live_admin` also asks GitHub, uncached, whether
+        the recorded approver (login and actor ID) is an admin now, as landing does; when that cannot be
+        read it raises (`GitHubUnavailable`), so landing waits rather than refusing."""
+        from . import scope_grants
+        from .feeds import _admin_scope
+
+        if isinstance(row.get("number"), SourceNumber) or not row.get("head_sha"):
+            return None
+        evidence = loads(row.get("evidence"), {})
+        paths, merge_base = evidence.get(CONTROL_PATHS), evidence.get(CONTROL_MERGE_BASE)
+        if evidence.get(CONTROL_EVIDENCE) is not True or not isinstance(paths, list) or not merge_base:
+            return None
+        if not scope_grants.grantable(paths):
+            return None
+        grant = _admin_scope(evidence, row["head_sha"])
+        if (
+            grant is None
+            or grant.get("head_sha") != row["head_sha"]
+            or grant.get("merge_base_sha") != merge_base
+            or type(grant.get("actor_id")) is not int
+        ):
+            return None
+        if live_admin:
+            # A fresh read, never the admin cache (which serves stale answers through an outage), of
+            # the recorded account: its login must still name the recorded actor ID. An unreadable
+            # answer raises `GitHubUnavailable`.
+            login = str(grant.get("actor_login") or "")
+            if not login or not self.source.repository_admin(login, actor_id=grant["actor_id"]):
+                return None
+        return frozenset(paths)
+
+    def _scope_grants(
+        self, rows: Sequence[dict[str, Any]], *, live_admin: bool = False
+    ) -> dict[tuple[str, str], frozenset[str]]:
+        """`_scope_grant` of each of `rows` (input rows), keyed as a chain commit names its member:
+        `(Source-PR, Accepted-Head)`. Empty unless control-file inputs are routed."""
+        if not self._control_routing_active():
+            return {}
+        grants = {}
+        for row in rows:
+            grant = self._scope_grant(row, live_admin=live_admin)
+            if grant is not None:
+                key = f"{self._member_repository(row['number'])}#{int(row['number'])}"
+                grants[(key, row["head_sha"])] = grant
+        return grants
+
+    def _batch_grants(
+        self, batch: dict[str, Any] | None, row: dict[str, Any] | None = None
+    ) -> dict[tuple[str, str], frozenset[str]]:
+        """`_scope_grants` of the batch's active members' inputs, and of `row` (a prospective member).
+        With `row` (a placement) and the lane on (the rollback), none: no new batch relies on a grant,
+        while one already carrying a granted member still validates its repairs with them."""
+        if row is not None and self._control_lane_active():
+            return {}
+        rows = []
+        if batch is not None:
+            for member in self._active_members(batch):
+                found = self.store.row("inputs", {"id": member["input_id"]})
+                if found is not None:
+                    rows.append(found)
+        if row is not None:
+            rows.append(row)
+        return self._scope_grants(rows)
+
+    def _scope_supported(self, base: str, tip: str, grants: dict[tuple[str, str], frozenset[str]]) -> bool:
+        """Whether source-candidate CI's scope check accepts `base..tip`: no path outside the native path
+        policy, or each such change made by a member holding a grant (`scope_grants.violations`). Raises
+        `chain.ChainError` when that cannot be read, which callers treat as unknown, never as refused."""
+        problems = self.mixed.scope_violations(base, tip, grants)  # ChainError: unknown, the caller retries
+        if problems:
+            self.log.info("source-candidate scope refuses %s..%s: %s", base[:12], tip[:12], "; ".join(problems[:3]))
+        return not problems
 
     def _lane_probe_eligible(self, row: dict[str, Any], batch: dict[str, Any]) -> bool:
         """`_probe_eligible` for the lane batch. A `source-ci-scope` refusal says nothing about this
@@ -3331,11 +4290,13 @@ class Controller:
     def _control_lane_insertion(self, now: float, probed: set[tuple[int, int]], started: float, budget: float) -> None:
         """Probe the waiting control-file inputs into the lane batch, first in first out, creating it on
         the canonical commit when none is open. Shares the tick's probe budget and `probed` set."""
+        self._classify_control_inputs(now)
         if not self._control_lane_active():
             return
-        self._classify_control_inputs(now)
         canonical = self._canonical
-        rows = [row for row in self._waiting() if self._control_input(row) and not self._label_blocked(row)]
+        rows = self._sprint_inputs(
+            [row for row in self._waiting() if self._control_input(row) and not self._label_blocked(row)]
+        )
         if canonical is None or not rows:
             return
         lane = self._lane_batch()
@@ -3462,9 +4423,10 @@ class Controller:
 
     def _current_attempt(self, head: dict[str, Any]) -> dict[str, Any] | None:
         rows = self.store.query(
-            "SELECT * FROM ci_attempts WHERE batch_id=? AND batch_version=? "
-            "AND NOT (dispatch_state='rejected' AND outcome='superseded') ORDER BY id DESC LIMIT 1",
-            (head["id"], head["version"]),
+            "SELECT * FROM ci_attempts WHERE batch_id=? AND batch_version=? AND early!=? "
+            "AND NOT (dispatch_state='rejected' AND outcome='superseded') "
+            "AND substr(outcome_detail, 1, ?) != ? ORDER BY id DESC LIMIT 1",
+            (head["id"], head["version"], EARLY_PENDING, len(READOPTED_OVER), READOPTED_OVER),
         )
         return rows[0] if rows else None
 
@@ -3481,9 +4443,10 @@ class Controller:
         The repair worker publishes Lake outputs keyed by the tip it verified, and CI fetches them for
         the exact head, which a rebase replaces. Lake reuses artifacts by content trace, so the outputs
         of a nearly identical tree are safe and nearly complete: the batch's previous tips (newest
-        first, at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`), then the tips of the most recently landed heads
-        (`_landed_tips`), then its base, then the canonical commit when it differs. No revision appears
-        twice and the head's own tip, which CI is given separately, is left out.
+        first, at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`), then the prepared tips of its pre-rebased chain
+        that land with the head (`_prepared_tips`, likewise), then the tips of the most recently landed
+        heads (`_landed_tips`), then its base, then the canonical commit when it differs. No revision
+        appears twice and the head's own tip, which CI is given separately, is left out.
         """
         revs = self._previous_tips(head)
 
@@ -3491,10 +4454,14 @@ class Controller:
             if sha and sha != head["tip"] and sha not in revs:
                 revs.append(sha)
 
+        for tip in self._prepared_tips(head, head["tip"], limit=REPAIR_OUTPUTS_PREVIOUS_TIPS):
+            add(tip)
         for tip in self._landed_tips(head["id"]):
             add(tip)
         add(head["base"])
         add(self._canonical)
+        for seeded in self._seeded_revs(head["id"]):  # an operator's verified build (decision 298)
+            add(seeded)
         return revs
 
     def _previous_tips(self, batch: dict[str, Any], version: int | None = None) -> list[str]:
@@ -3511,9 +4478,62 @@ class Controller:
                 tips.append(row["tip"])
         return tips
 
+    def _prepared_tips(
+        self, batch: dict[str, Any], tip: str, *, limit: int | None = None, only: str | None = None
+    ) -> list[str]:
+        """The tips adopted or clean preparations of the batch's pre-rebased chain published outputs for
+        that land with `tip`, newest first, without repeats, at most `limit`; with `only`, at most that
+        revision.
+
+        A prepared pre-rebased chain becomes the batch's tip, and so a `batch_tips` entry, only when the
+        head it was prepared on lands as that tip and `main` stays there. When `main` moves first (a
+        control-file lane batch or a direct commit lands), the seal replays the prepared chain onto it
+        (`_seal_from_pre_rebase`) and the prepared tip, whose outputs a worker published and whose tree
+        differs only in what `main` added, is recorded nowhere else. A preparation is an adopted
+        submission (`pre-rebase-prepared`) or a clean release (`prepared` with `pre_rebased`), whose
+        `onto` is its task's. Listed only when it holds nothing that does not land with `tip`, by the
+        rule `_pool_problem` applies to an attestation's pool (decision 202): the head it was prepared
+        on (`onto`) is `tip`, an ancestor of it or the tip a `landed` batch landed as, so the chain is
+        the batch's own members on landed code, as its own `batch_tips` are; and its outputs came from
+        this batch's own clean pool (`output_provenance` with this batch's ID). A preparation on a head
+        tip that never landed is never listed. The database rules come first, and each distinct `onto`
+        is checked against `tip` with at most one `git merge-base`."""
+        entries = self.store.journal_entries("pre-rebase-prepared", batch["id"]) + [
+            entry
+            for entry in self.store.journal_entries("prepared", batch["id"])
+            if entry["detail"].get("pre_rebased") and entry["detail"].get("clean")
+        ]
+        entries.sort(key=lambda entry: entry["id"], reverse=True)
+        tips: list[str] = []
+        seen: set[str] = set()
+        lands: dict[str, bool] = {}
+        for entry in entries:
+            if limit is not None and len(tips) >= limit:
+                break
+            prepared = entry["detail"].get("tip")
+            if not isinstance(prepared, str) or prepared in seen or (only is not None and prepared != only):
+                continue
+            seen.add(prepared)
+            if not re.fullmatch(r"[0-9a-f]{40}", prepared):
+                continue
+            if self.store.row("output_provenance", {"tip": prepared, "batch_id": batch["id"]}) is None:
+                continue
+            onto = entry["detail"].get("onto")
+            if onto is None and entry["kind"] == "prepared":
+                onto = (self.store.row("tasks", {"id": entry["detail"].get("task_id")}) or {}).get("onto")
+            if not isinstance(onto, str) or not re.fullmatch(r"[0-9a-f]{40}", onto):
+                continue
+            if onto not in lands:
+                lands[onto] = onto == tip or bool(
+                    self.store.row("batches", {"repository": self.repository, "tip": onto, "state": BATCH_LANDED})
+                    or chain._git(self.clone, "merge-base", "--is-ancestor", onto, tip).returncode == 0
+                )
+            if lands[onto]:
+                tips.append(prepared)
+        return tips
+
     def _landed_tips(self, exclude: int | None = None) -> list[str]:
-        """The published tips of the last `REPAIR_OUTPUTS_LANDED_HEADS` landed batches, newest batch
-        first and each batch's tips newest first (at most `REPAIR_OUTPUTS_PREVIOUS_TIPS` per batch),
+        """The tips the last `REPAIR_OUTPUTS_LANDED_HEADS` landed batches landed as, newest batch first,
         without repeats and without batch `exclude`.
 
         A landed head's tip is published to the repair cache by the worker that verified it, but the
@@ -3527,28 +4547,26 @@ class Controller:
             order="landed_at DESC, id DESC",
             limit=REPAIR_OUTPUTS_LANDED_HEADS + (exclude is not None),
         )
+        # Only the tip each batch landed as: its earlier tips can hold outputs of members that never
+        # landed, which another batch's pool must not be seeded with (decision 202, `_pool_problem`).
         for batch in [b for b in landed if b["id"] != exclude][:REPAIR_OUTPUTS_LANDED_HEADS]:
-            own: list[str] = []
-            for row in self.store.rows("batch_tips", {"batch_id": batch["id"]}, order="version DESC"):
-                if len(own) >= REPAIR_OUTPUTS_PREVIOUS_TIPS:
-                    break
-                if row["tip"] and row["tip"] not in own:
-                    own.append(row["tip"])
-            tips.extend(tip for tip in own if tip not in tips)
+            if batch["tip"] and batch["tip"] not in tips:
+                tips.append(batch["tip"])
         return tips
 
     def _warm_revs(self, task: dict[str, Any], batch: dict[str, Any]) -> list[str]:
         """The revisions whose published repair outputs the worker restores before the agent runs.
 
         A `pre_rebase` task builds on the head's tip, which is never in the public cache: the head's
-        current tip (the task's `onto` first should the head have moved since), its previous tips
-        (newest first, at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`), then the head's base. A `prepare` task
-        of the pre-rebased chain builds there too: the head's tips, then the batch's own tips (the one
+        current tip (the task's `onto` first should the head have moved since), then the head's base.
+        Never another batch's earlier tips (decision 202). A `prepare` task
+        of the pre-rebased chain builds there too: the head's tip, then the batch's own tips (the one
         the pre-rebase covers, then the earlier ones). A `prepare` task on the batch's own base: the
         batch's previous tips, then that base. A `repair` or `rebase_conflict` task on the head: the
         head's current tip, its previous tips, then its base and the canonical commit. Every kind also
         names the tips of the most recently landed heads (`_landed_tips`) after the batch tips and
-        before the base. Lake reuses artifacts by content trace, so a nearly identical tree's outputs
+        before the base. Every kind but `pre_rebase` also names, after the batch's previous tips, the
+        prepared tips of its pre-rebased chain that land with the task's tip (`_prepared_tips`). Lake reuses artifacts by content trace, so a nearly identical tree's outputs
         serve nearly completely.
         """
         revs: list[str] = []
@@ -3558,18 +4576,25 @@ class Controller:
                 revs.append(sha)
 
         def head_tips() -> dict[str, Any] | None:
+            # Only the head's current tip, which this batch builds on and so lands with: its earlier tips
+            # can hold outputs of members it no longer has (decision 202, `_pool_problem`).
             add(task["onto"])
             ahead = self._head()
             if ahead is None or ahead["id"] == batch["id"]:
                 return None
             add(ahead["tip"])
-            for tip in self._previous_tips(ahead):
-                add(tip)
             return ahead
 
         def landed() -> None:
             for tip in self._landed_tips(batch["id"]):
                 add(tip)
+
+        def prepared(tip: str) -> None:
+            # The batch's prepared pre-rebased tips that land with the tip the task builds, which a
+            # seal that replayed them onto a moved `main` recorded nowhere else (`_prepared_tips`).
+            for sha in self._prepared_tips(batch, tip, limit=REPAIR_OUTPUTS_PREVIOUS_TIPS):
+                if sha != tip:
+                    add(sha)
 
         if task["kind"] == TASK_PRE_REBASE:
             ahead = head_tips()
@@ -3583,11 +4608,13 @@ class Controller:
             add(task["pre_rebase_source"])
             for tip in self._previous_tips(batch, task["batch_version"]):
                 add(tip)
+            prepared(task["tip"])
             landed()
         elif task["kind"] == TASK_PREPARE:
             for tip in self._previous_tips(batch, task["batch_version"]):
                 if tip != task["tip"]:
                     add(tip)
+            prepared(task["tip"])
             landed()
             add(task["base"])
         elif task["kind"] in (TASK_REPAIR, TASK_REBASE_CONFLICT):
@@ -3597,9 +4624,14 @@ class Controller:
             add(batch["tip"])
             for tip in self._previous_tips(batch):
                 add(tip)
+            prepared(task["tip"])
             landed()
             add(task["base"])
             add(self._canonical)
+        # Every kind: the outputs an operator seeded for this batch from a verified build (decision 298),
+        # last, since the batch's own tips are nearer to what the task builds.
+        for seeded in self._seeded_revs(batch["id"]):
+            add(seeded)
         return revs
 
     def _create_open_batch(self, base: str, now: float) -> dict[str, Any]:
@@ -3741,6 +4773,7 @@ class Controller:
         self._notify_stuck_heads(now)
         self._settle_repair_stalls(now)
         self._watch_head_progress(now)
+        self._sweep_status_notices(now)
         if self.mixed is not None and self.mixed.mode == "admit" and self.setting("publication_enabled"):
             sync_key = f"mixed-sync:startup:{self.mixed.generation}:{self.revision}"
             self._enqueue("mixed-sync", sync_key, {})
@@ -3758,26 +4791,44 @@ class Controller:
             return list(self._reasons)
         self._follow_anticipated(now)
         self._recheck_missing_sources(now)
+        self._hand_off_missing_sources(now)
         hold = self._state("inference_hold")
         if hold:
             self._reasons.append(f"inference hold since {hold['since']:.0f}: {hold['last_error']}")
         offer()
+        # Before the insertion passes, so an automatic bump whose emergency request was withdrawn is
+        # withdrawn before anything could draw it, and a request it makes is served in this pass.
+        bump_auto.run(self, now)
+        offer()
         self._fetch_declaration_names(now)
+        # Before insertion, so the input of an ejection cut short is not placed in an ordinary batch
+        # before its withdrawal is finished.
+        self._resume_stalled_head_eject(now)
         self._insertion_passes(now)
+        offer()
+        # Before sealing, so a member it takes out never reaches the next head (decision 175 B).
+        main_integration.run(self, now)
+        forgejo_pr_build.run(self, now)
         for step in (
             self._supersede_stale_pre_rebase,
+            self._eject_stalled_head,
             self._emergency,
             self._seal,
             self._reconcile_head,
+            self._discard_unverified_pre_rebase,
             self._pre_rebase,
             self._prepare_open_batches,
             self._prepare_pre_rebased,
+            self._early_staging,
             self._republish_retained_refs,
         ):
             offer()
             step(now)
         offer()
         self._drain_outbox(self.clock())
+        # Last: an optional log read must not delay the head's reconciliation or the outbox.
+        offer()
+        self._refresh_unlocated_diagnostics(now)
         self._set_state("last_tick_at", now)
         return list(self._reasons)
 
@@ -4038,8 +5089,75 @@ class Controller:
 
     @staticmethod
     def _prediction_task(task: dict[str, Any]) -> bool:
+        """A speculative head task that runs alongside the head's own staging run: a predicted repair
+        (`admission_predictions`) or the head's parallel local check (`parallel_check`), while proactive."""
         return any(
-            d.get("proactive") for d in loads(task["diagnostics"], []) if d.get("kind") == "admission_predictions"
+            d.get("proactive")
+            for d in loads(task["diagnostics"], [])
+            if d.get("kind") in ("admission_predictions", PARALLEL_CHECK)
+        )
+
+    @staticmethod
+    def _parallel_check(task: dict[str, Any]) -> dict[str, Any] | None:
+        return next((d for d in loads(task["diagnostics"], []) if d.get("kind") == PARALLEL_CHECK), None)
+
+    def _supersede_parallel_check(
+        self, head: dict[str, Any], task: dict[str, Any], resolution: str, now: float
+    ) -> None:
+        with self.store.transaction():
+            self.store.update(
+                "tasks", {"id": task["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution=resolution
+            )
+            for claim in self._active_claims(head["id"], task_id=task["id"]):
+                self._release_claim(claim, "superseded", now)
+            self.store.journal(now, "parallel-check-finished", head["id"], task_id=task["id"], superseded=resolution)
+        self._wake.set()
+
+    def _proactive_check(self, task: dict[str, Any]) -> bool:
+        """The head's parallel check before staging has failed the tip (it is then a repair task)."""
+        return bool((self._parallel_check(task) or {}).get("proactive"))
+
+    def _schedule_parallel_check(self, head: dict[str, Any], now: float) -> None:
+        """Verify the head's tip on a repair worker while staging runs it (decision 174, step 4).
+
+        Only for a dispatched, pending attempt on a tip that is not known-good (`_head_tip_verified`)
+        and that CI never failed (a tip staged again unchanged was verified by the worker already), at
+        most once per head version. The task is a `repair` of the head with a proactive
+        `parallel_check` diagnostic: the worker builds warm and runs every check; a clean result is
+        submitted unchanged and records the tip as verified (`_adopt_prediction_noop`), so the next
+        batch is prepared on it; errors are repaired, and the repaired tip becomes the head's next
+        version, whose dispatch cancels the running staging run (`_cancel_superseded_runs`). Staging
+        stays the authority: a pass promotes the head and supersedes the check
+        (`_finish_prediction_pass`), and a source failure turns it into the ordinary repair task with
+        CI's diagnostics (`_update_prediction_verdict`)."""
+        if not self.setting("parallel_check_enabled") or self._state("inference_hold"):
+            return
+        if self._open_task(head) is not None or head["urgent"] == URGENT_EMERGENCY:
+            return
+        attempt = self._current_attempt(head)
+        if (
+            attempt is None
+            or attempt["outcome"] != OUTCOME_PENDING
+            or attempt["head_sha"] != head["tip"]
+            or attempt["dispatch_state"] in {"prepared", "rejected"}
+        ):
+            return
+        if self._head_tip_verified(head) or self._tip_failed(head["tip"]):
+            return
+        key = f"parallel_check:{head['id']}:{head['version']}"
+        if self._state(key):
+            return
+        check = {
+            "kind": PARALLEL_CHECK,
+            "proactive": True,
+            "attempt_id": attempt["id"],
+            "message": "staging is running this tip; verify it locally and repair what fails",
+        }
+        task_id = self._create_task(head, TASK_REPAIR, head["base"], [check], now, ci_attempt_id=attempt["id"])
+        self._set_state(key, {"task_id": task_id, "at": now, "tip": head["tip"]})
+        self._count("parallel_checks")
+        self.store.journal(
+            now, "parallel-check-started", head["id"], task_id=task_id, attempt_id=attempt["id"], tip=head["tip"]
         )
 
     def _schedule_predicted_repair(self, head: dict[str, Any], now: float) -> None:
@@ -4113,16 +5231,30 @@ class Controller:
 
     def _adopt_prediction_noop(self, task, claim, batch, tip, retained, notes, now):
         # A conservative prediction may turn out to be harmless. Keep the existing candidate
-        # and its CI rather than create an identical version and force another build.
+        # and its CI rather than create an identical version and force another build. A parallel
+        # check that found nothing to repair records the tip as verified when the worker's checks
+        # all passed on it (decision 174, step 4).
+        check = self._parallel_check(task) is not None
+        verified = self._locally_verified(notes, tip) and tip == batch["tip"]
         with self.store.transaction():
             self.store.update(
                 "tasks",
                 {"id": task["id"]},
                 state=TASK_SUBMITTED,
                 resolved_at=now,
-                resolution="prediction-unchanged",
+                resolution="parallel-check-clean" if check else "prediction-unchanged",
                 submissions=task["submissions"] + 1,
             )
+            if verified:
+                self.store.update(
+                    "batches", {"id": batch["id"]}, verified_tip=tip, attestation=self._notes_attestation(notes, tip)
+                )
+            self._record_provenance(notes, tip, batch["id"], now)
+            if check:
+                self._count("parallel_checks_clean" if verified else "parallel_checks_unverified")
+                self.store.journal(
+                    now, "parallel-check-finished", batch["id"], task_id=task["id"], tip=tip, verified=verified
+                )
             for active in self._active_claims(batch["id"], task_id=task["id"]):
                 self._release_claim(active, "submitted" if active["id"] == claim["id"] else "superseded", now)
             self.store.insert(
@@ -4162,15 +5294,17 @@ class Controller:
     def _update_prediction_verdict(self, head, task, attempt, now):
         if attempt["outcome"] == OUTCOME_SOURCE_FAILURE:
             knowledge = [
-                dict(d, proactive=False, was_proactive=True)
+                dict(d, proactive=False, was_proactive=True, converted_at=now)
                 for d in loads(task["diagnostics"], [])
-                if d.get("kind") == "admission_predictions"
+                if d.get("kind") in ("admission_predictions", PARALLEL_CHECK)
             ]
             self.store.update(
                 "tasks", {"id": task["id"]}, diagnostics=dumps([*loads(attempt["diagnostics"], []), *knowledge])
             )
-        elif attempt["outcome"] in (OUTCOME_INFRASTRUCTURE, OUTCOME_SUPERSEDED):
-            self._ci(head, now)  # speculative work must not disable the controller's retry policy
+        elif attempt["outcome"] in (OUTCOME_INFRASTRUCTURE, OUTCOME_SUPERSEDED) and head["base"] == self._canonical:
+            # Speculative work must not disable the controller's retry policy; a head behind `main` is
+            # rebased first, never dispatched again on its old base.
+            self._ci(head, now)
 
     # --- insertion ---------------------------------------------------------------------------------
 
@@ -4184,6 +5318,9 @@ class Controller:
             if (not isinstance(row["number"], SourceNumber) or self.mixed is not None and self.mixed.mode == "admit")
             # An emergency request is drawn only into its own batch (`_emergency`).
             and row["urgent"] != URGENT_EMERGENCY
+            # An automatic bump's approval is for the emergency lane only: once its request is gone it
+            # waits for `bump_auto` to withdraw it and never joins an ordinary batch.
+            and not bump_auto.automatic(row)
         ]
         rows.sort(key=lambda row: (-row["urgent"], -row["priority"], row["approved_at"], row["id"]))
         return rows
@@ -4370,12 +5507,19 @@ class Controller:
         scan_unavailable: str | None = None
         scope_supported = True
         held: str | None = None
+        grants = self._batch_grants(batch, row)
+        canonical = self._canonical
+        inherited: set[tuple[str, str]] = set()
         try:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
                     raise chain.ChainError(f"accepted head {row['head_sha']} is not available")
                 result = chain.build(self.clone, batch["tip"], [member], chain_id=chain_id)
-                gaps, scan_unavailable, scope_supported = self._replay_preflight(batch["base"], batch["tip"], result)
+                gaps, scan_unavailable, scope_supported = self._replay_preflight(
+                    batch["base"], batch["tip"], result, grants
+                )
+                if gaps:
+                    inherited = self._inherited_gaps(canonical, row["head_sha"], gaps, tip=result.tip) or set()
                 check = getattr(self.admission, "insertion_check", None)
                 if result.status == chain.CLEAN and callable(check):
                     held = check(row["number"], row["head_sha"])
@@ -4399,6 +5543,15 @@ class Controller:
                     "inputs", {"id": row["id"]}, state=INPUT_WAITING, batch_id=None, last_probe="blocked-label"
                 )
                 self._release_claim(claim, "blocked-label", now)
+            return False
+        if batch["urgent"] != URGENT_EMERGENCY and not self._sprint_inputs([fresh]):
+            # Sprint mode began, or the sprint label went, while the probe ran: it waits, unplaced. The
+            # emergency batch is exempt: an emergency request lands whatever its labels.
+            with self.store.transaction():
+                self.store.update(
+                    "inputs", {"id": row["id"]}, state=INPUT_WAITING, batch_id=None, last_probe="sprint-label"
+                )
+                self._release_claim(claim, "sprint-label", now)
             return False
         if failure is not None:
             with self.store.transaction():
@@ -4531,6 +5684,40 @@ class Controller:
             self.store.journal(
                 now, "probe-import-scan-unavailable", batch["id"], number=row["number"], reason=scan_unavailable
             )
+        if gaps and all(gap in inherited for gap in gaps):
+            # Every new gap is inherited: the PR's own head changed neither the importer nor the
+            # source, so the batch's older base, or a batch-mate's removal, made it. That is no reason
+            # to refuse the PR; it waits and is probed against the next open batch, as after a
+            # textual conflict. The batch's journal names the gap for its repair.
+            listed = [{"path": path, "module": module} for path, module in gaps[:8]]
+            with self.store.transaction():
+                open_ids = {str(b["id"]) for b in self._open_batches()}
+                conflicts = {k: v for k, v in loads(row["probe_conflicts"], {}).items() if k in open_ids}
+                conflicts[str(batch["id"])] = batch["base"]
+                self.store.update(
+                    "inputs",
+                    {"id": row["id"]},
+                    state=INPUT_WAITING,
+                    batch_id=None,
+                    last_probe=MISSING_SOURCE_INHERITED,
+                    last_probe_tip=batch["tip"],
+                    last_probe_base=batch["base"],
+                    probe_conflicts=dumps(conflicts),
+                )
+                self._release_claim(claim, MISSING_SOURCE_INHERITED, now)
+                self._count("missing_source_inherited")
+                self.store.journal(
+                    now,
+                    "probe-missing-source-inherited",
+                    batch["id"],
+                    number=row["number"],
+                    tip=batch["tip"],
+                    gaps=listed,
+                    removed_by=self._source_removals(batch, gaps),
+                )
+            return False
+        # A gap the PR inherited does not count against it beside one of its own.
+        gaps = [gap for gap in gaps if gap not in inherited]
         if gaps:
             # The replay is clean but the prospective tree has an import with no source that the
             # current tip does not have: this PR removed the source or added the import. CI's
@@ -4577,6 +5764,19 @@ class Controller:
                     "at": now,
                 },
             ][-8:]
+            # The input is one approved head: its first refusal is the oldest recorded one (legacy
+            # rows keep their history), else this one.
+            evidence.setdefault(
+                MISSING_SOURCE_FIRST_REFUSED,
+                min(
+                    (
+                        e["at"]
+                        for e in evidence["merge_selection"]
+                        if e.get("kind") == "missing_source" and isinstance(e.get("at"), (int, float))
+                    ),
+                    default=now,
+                ),
+            )
             try:
                 evidence[MISSING_SOURCE_WATCH] = self._dependency_watch([(row, listed)])[0]
             except chain.ChainError:
@@ -4649,9 +5849,10 @@ class Controller:
             if self.setting("publication_enabled") and self.setting("membership_label"):
                 self._enqueue(
                     "labels",
-                    f"member-label:{batch['id']}:{row['number']}",
+                    f"member-label:{batch['id']}:{row['number']}:{row['id']}",
                     {"number": row["number"], "add": [self.setting("membership_label")], "remove": []},
                 )
+            self._status_notice(row, f"inserted:{batch['id']}")
             if self.setting("admission_insertion_check") and not isinstance(row["number"], SourceNumber):
                 self._count("insertion_checks_passed")
             self.store.journal(
@@ -4667,17 +5868,18 @@ class Controller:
         return True
 
     def _replay_preflight(
-        self, base: str, tip: str, result: chain.ChainResult
+        self, base: str, tip: str, result: chain.ChainResult, grants: dict[tuple[str, str], frozenset[str]]
     ) -> tuple[list[tuple[str, str]], str | None, bool]:
         """The checks a clean replay onto `tip` (on `base`) gets before insertion, run without the lock:
         the new import gaps, why the import scan was unavailable, and whether the source-candidate scope
-        supports the candidate (`_source_ci_required` says whether that applies)."""
+        supports the candidate under the members' admin `grants` (`_source_ci_required` says whether that
+        applies)."""
         if result.status != chain.CLEAN:
             return [], None, True
         gaps, scan_unavailable = self._new_import_gaps(tip, result)
         scope_supported = True
         if self.mixed is not None and self.mixed.mode == "admit":
-            scope_supported = self.mixed.supports_candidate(base, result.tip)
+            scope_supported = self._scope_supported(base, result.tip, grants)
         return gaps, scan_unavailable, scope_supported
 
     def _source_ci_required(self, number: Any, batch: dict[str, Any] | None) -> bool:
@@ -4742,6 +5944,69 @@ class Controller:
                 found.append(holder["id"])
         return found
 
+    def _inherited_gaps(
+        self, canonical: str | None, head: str, gaps: list[tuple[str, str]], tip: str | None = None
+    ) -> set[tuple[str, str]] | None:
+        """The `(importer, module)` gaps the PR's own `head` did not make: the head carries the importer
+        exactly as at its merge base with `canonical` (so the import is not the PR's), the source is as
+        it was there (present or absent: the PR did not remove it), and, given the probe's prospective
+        `tip`, the importer there is the head's own blob (not a PR edit that git carried across a rename
+        to this path). None when git fails, which the caller treats as nothing inherited.
+
+        A probe squashes the head against its merge base with the batch's tip, so on a batch whose
+        base is older than the head's, everything `main` gained since (an importer of a module a
+        batch-mate renamed, say) appears as the PR's own change.
+        """
+        if not canonical or not gaps:
+            return set()
+        found = chain._git(self.clone, "merge-base", canonical, head)
+        since = found.stdout.strip() if found.returncode == 0 else ""
+        if not since:
+            return None
+
+        def provider(module: str) -> str:
+            return module.replace(".", "/") + ".lean"
+
+        # `cat-file --batch-check` reads one spec per line, so a path with a line break cannot be asked.
+        askable = [(path, module) for path, module in gaps if not any(c in path + module for c in "\r\n")]
+        commits = [since, head, *([tip] if tip else [])]
+        try:
+            ids = self._blob_ids(
+                [f"{c}:{p}" for path, module in askable for c in commits for p in (path, provider(module))]
+            )
+        except chain.ChainError:
+            return None
+        inherited = set()
+        for path, module in askable:
+            importer = ids.get(f"{head}:{path}", "")
+            if not importer or importer != ids.get(f"{since}:{path}", ""):
+                continue
+            if tip and ids.get(f"{tip}:{path}", "") != importer:
+                continue
+            if ids.get(f"{head}:{provider(module)}", "") != ids.get(f"{since}:{provider(module)}", ""):
+                continue
+            inherited.add((path, module))
+        return inherited
+
+    def _source_removals(self, batch: dict[str, Any], gaps: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        """The batch's commits that delete a missing source of `gaps`, with their member's PR where known:
+        for the `probe-missing-source-inherited` journal entry, which the batch's repair can read."""
+        providers = sorted({module.replace(".", "/") + ".lean" for _, module in gaps[:8]})
+        log = chain._git(
+            self.clone,
+            "log",
+            "--no-renames",
+            "--diff-filter=D",
+            "--format=%H",
+            f"{batch['base']}..{batch['tip']}",
+            "--",
+            *(f":(literal){p}" for p in providers),
+        )
+        if log.returncode != 0:
+            return []
+        numbers = {m["commit_sha"]: m["number"] for m in self._members(batch["id"])}
+        return [{"commit": sha, "pr": numbers.get(sha)} for sha in log.stdout.split()[:8]]
+
     def _tree_has(self, commit: str, path: str) -> bool:
         """Whether `commit` carries a blob at `path` (`rev:path` cannot take a `^{blob}` peel)."""
         return chain._git(self.clone, "cat-file", "-e", f"{commit}:{path}").returncode == 0
@@ -4753,6 +6018,20 @@ class Controller:
         except (ValueError, UnicodeError, subprocess.SubprocessError):
             return set()
         return {path for path, _ in planner.changes.get(sha, [])}
+
+    @staticmethod
+    def _missing_source_text(gaps: list[dict[str, Any]]) -> str:
+        """The gaps of a `missing-source` refusal, as one sentence per gap."""
+        parts = []
+        for gap in gaps:
+            provider = gap["module"].replace(".", "/") + ".lean"
+            if gap.get("changed", True):
+                parts.append(f"`{gap['path']}` imports `{gap['module']}`, but no source provides it (`{provider}`).")
+            else:
+                parts.append(
+                    f"`{gap['path']}` still imports `{gap['module']}`, whose source `{provider}` this PR removes."
+                )
+        return " ".join(parts)
 
     def _missing_source_request(self, row: dict[str, Any], gaps: list[dict[str, Any]]) -> None:
         if not self.setting("publication_enabled"):
@@ -4862,6 +6141,51 @@ class Controller:
     def _native_admission_open(self) -> bool:
         return bool(self.mixed is not None and self.mixed.mode == "admit" and self.setting("forgejo_admission_enabled"))
 
+    def _hand_off_missing_sources(self, now: float) -> None:
+        """Hand each `missing-source` refusal that has stood `missing_source_handoff_seconds` at its head
+        to the PR's worker, as a recovery request.
+
+        The refusal itself stays: `_recheck_missing_sources` keeps watching it, and on GitHub it can
+        still re-admit the head unchanged when the missing source appears. On Forgejo the queue's own
+        recovery request holds that head, so the request waits out the grace period first: the
+        recheck gets the early window, when a provider is most likely to land, and the worker gets
+        the PR when nothing has. Keyed by head, so each refused head is handed off once."""
+        if not self.setting("publication_enabled"):
+            return
+        grace = float(self.setting("missing_source_handoff_seconds"))
+        for row in self._current_refusals():
+            gaps = loads(row["last_probe"], None)
+            if not isinstance(gaps, list) or not gaps:
+                continue
+            if not all(isinstance(g, dict) and g.get("path") and g.get("module") for g in gaps):
+                continue
+            evidence = loads(row["evidence"], {})
+            first = evidence.get(MISSING_SOURCE_FIRST_REFUSED)
+            if not isinstance(first, (int, float)):
+                # Refusals recorded before the first-refusal time: the oldest history that remains.
+                refused = [
+                    e.get("at")
+                    for e in evidence.get("merge_selection", [])
+                    if e.get("kind") == "missing_source" and isinstance(e.get("at"), (int, float))
+                ]
+                first = min(refused) if refused else None
+            if first is None or now - first < grace:
+                continue
+            key = f"recovery-missing-source:{row['number']}:{row['head_sha']}"
+            if self.store.row("outbox", {"key": key}) is not None:
+                continue
+            with self.store.transaction():
+                self._recovery_request(
+                    key,
+                    row["number"],
+                    row["head_sha"],
+                    self._missing_source_text(gaps)
+                    + " The merge queue keeps watching for the missing source, but nothing has provided it "
+                    "since it refused this head; fix it on the branch and push.",
+                    f"<!-- {COMMENT_MARKER} missing-source-handoff:{row['head_sha']} -->",
+                )
+                self.store.journal(now, "missing-source-handoff", number=row["number"], head=row["head_sha"])
+
     def _recheck_missing_sources(self, now: float) -> None:
         """Re-admit `missing-source` refusals whose dependency fingerprint changed, at their original age.
 
@@ -4923,11 +6247,29 @@ class Controller:
         for (row, gaps), fingerprint in zip(refusals, prints, strict=True):
             evidence = loads(row["evidence"], {})
             recorded = before[row["id"]] if row["id"] in before else evidence.get(MISSING_SOURCE_WATCH)
-            if fingerprint != recorded:
+            if fingerprint != recorded or self._refused_for_inherited_gaps(row, gaps):
+                # Changed dependencies, or a refusal whose every gap is inherited (refused before
+                # probes told inherited gaps apart): the head is probed again.
                 self._readmit_missing_source(row, gaps, fingerprint, now)
             elif row["id"] in before:
                 evidence[MISSING_SOURCE_WATCH] = fingerprint  # from now on, active batches count
                 self.store.update("inputs", {"id": row["id"]}, evidence=dumps(evidence))
+
+    def _refused_for_inherited_gaps(self, row: dict[str, Any], gaps: list[dict[str, Any]]) -> bool:
+        """Whether every gap of this refusal is inherited (`_inherited_gaps`), which a probe no longer
+        refuses. A refusal found to have a gap of its own is not examined again while the canonical
+        commit stays where it was (the merge base, and so the answer, can only move with it)."""
+        key = (row["id"], row["head_sha"], self._canonical)
+        if key in self._own_gap_refusals:
+            return False
+        pairs = {(g["path"], g["module"]) for g in gaps}
+        inherited = self._inherited_gaps(self._canonical, row["head_sha"], sorted(pairs))
+        if inherited is None:
+            return False  # asked again on the next recheck
+        if inherited == pairs:
+            return True
+        self._own_gap_refusals.add(key)
+        return False
 
     def _readmit_missing_source(
         self, row: dict[str, Any], gaps: list[dict[str, Any]], fingerprint: str, now: float
@@ -4970,6 +6312,8 @@ class Controller:
         current = self._input_for(number)
         if (
             current is None
+            # An automatic bump's approval ends with its attempt (`bump_auto`); never restored.
+            or bump_auto.automatic(current)
             or current["state"] != INPUT_CANCELLED
             or current["reason"] != MISSING_SOURCE_RECHECK
             or current["head_sha"] != head
@@ -4998,18 +6342,39 @@ class Controller:
         self._wake.set()
         return "readmitted"
 
+    def _recovery_request(self, key: str, number: Any, head: str, body: str, marker: str) -> None:
+        """Refuse `head` back to its author or worker: one outbox entry (kind `recovery`) that posts a
+        head-bound recovery request comment, then puts `needs-rebase` on and takes `ready-to-merge`
+        off. Workers treat the pair as an integration-repair handoff for exactly this head. One entry
+        keeps the two effects together across failures and restarts, and in order: the label change
+        that wakes GitHub's status reconciler always finds the comment. Delivered only while the PR
+        is open at `head` (`_perform`). Called with publication enabled."""
+        self._enqueue(
+            "recovery",
+            key,
+            {
+                "number": number,
+                "body": f"{RECOVERY_PREFIX}{head[:7]}`: {body}",
+                "marker": marker,
+                "recovery_head": head,
+            },
+        )
+
     def _conflict_request(self, row: dict[str, Any], paths: list[str], now: float) -> None:
         if not self.setting("publication_enabled"):
             return
         body = (
-            f"This PR conflicts with `{self.canonical_branch}` ("
+            f"this PR conflicts with `{self.canonical_branch}` ("
             + ", ".join(f"`{path}`" for path in paths[:20])
-            + "). Rebase it and approve it again."
+            + f"). Rebase it onto `{self.canonical_branch}`, resolve the conflicts and push; the new head "
+            "returns to ordinary CI and review, and needs approving again."
         )
-        self._enqueue(
-            "comment",
-            f"conflict:{row['number']}:{row['head_sha']}",
-            {"number": row["number"], "body": body, "marker": f"<!-- {COMMENT_MARKER} conflict:{row['head_sha']} -->"},
+        self._recovery_request(
+            f"recovery-conflict:{row['number']}:{row['head_sha']}",
+            row["number"],
+            row["head_sha"],
+            body,
+            f"<!-- {COMMENT_MARKER} conflict:{row['head_sha']} -->",
         )
 
     # --- the emergency lane ------------------------------------------------------------------------
@@ -5150,13 +6515,17 @@ class Controller:
         """The tick's emergency step: settle cancel intents, end a dead emergency batch, build one for
         the oldest request when none is live, and report what an open one waits for."""
         self._settle_cancel_intents(now)
+        self._settle_late_cancels(now)
         self._prune_preserved()
         self._prune_evicted()
         batch = self._emergency_batch()
         if batch is not None:
             if batch["state"] == BATCH_OPEN and not self._members(batch["id"]):
-                # A crash after allocation, or a probe that did not insert: the request is retried.
-                self._end_emergency(batch, "empty-allocation", now, keep_request=True)
+                # A crash after allocation, or an error the probe did not handle: the request is kept
+                # and retried, backing off if this keeps happening.
+                self._end_emergency(
+                    batch, "empty-allocation", now, keep_request=True, retry_reason="no member after the allocation"
+                )
                 batch = None
             elif not self._active_members(batch):
                 self._end_emergency(batch, "emptied", now)
@@ -5164,6 +6533,10 @@ class Controller:
             elif batch["state"] == BATCH_OPEN and (self._mixed_inert_batch(batch) or self._inert_ci_batch(batch)):
                 self._end_emergency(batch, "inert", now)
                 batch = None
+            elif (input_id := self._emergency_input(batch)) is not None:
+                # A built batch ends its request's empty-allocation streak, also after a crash between
+                # the insertion and the clearing that follows it.
+                self._clear_emergency_retry(input_id, now)
         if batch is None:
             batch = self._pick_emergency(now)
         if batch is None or batch["state"] != BATCH_OPEN:
@@ -5196,7 +6569,29 @@ class Controller:
                 continue  # held with every Forgejo input while placement is paused; the request is kept
             if row["state"] == INPUT_WAITING and self._label_blocked(row):
                 continue  # held while a blocking label stays; the request is kept
+            retry = self._emergency_retry(row)
+            if retry is not None and now < retry["next_at"]:
+                # Only a request whose batch failed to build has a streak: a waiting input's empty
+                # allocation, or an inserted input's singleton replay error. Its PR stays where it is
+                # (waiting, or in its open batch) and a younger request may be served meanwhile.
+                self._reasons.append(
+                    f"emergency request #{row['number']} backs off after {retry['failures']} failed attempts "
+                    f"({retry['reason']}); next at {repair_stall.clock(retry['next_at'])}"
+                )
+                continue
+            if bump_auto.automatic(row) and not bump_auto.vouches(self, row, row["head_sha"]):
+                # The automatic bump's own record no longer stands behind the approval (a withdrawal
+                # under way, or `bump_auto_toolchain` turned off for a toolchain bump): never staged.
+                self._reasons.append(
+                    f"emergency request #{row['number']} is an automatic bump it no longer vouches for"
+                )
+                continue
             if row["state"] == INPUT_WAITING:
+                if self.admission is not None and not self.admission.is_current(row["number"], row["head_sha"]):
+                    # Its probe would end `admission-pending`: no batch is allocated until admission
+                    # has evaluated the accepted head.
+                    self._reasons.append(f"emergency request #{row['number']} waits for admission to evaluate it")
+                    continue
                 return self._build_emergency(row, now)
             owner = self.store.row("batches", {"id": row["batch_id"]}) if row["batch_id"] is not None else None
             if owner is None or owner["state"] not in (BATCH_OPEN, BATCH_HEAD):
@@ -5218,8 +6613,8 @@ class Controller:
 
         `_probe` runs unlocked; no transaction is held across it. Its refusals refuse the request
         (`conflicts-with-main` and `missing-source` also cancel the input, as for any probe); a
-        transient failure (`probe-error`, `batch-moved`, `admission-pending`) ends the allocation and
-        keeps the request for the next pass."""
+        transient failure (`probe-error`, `batch-moved`, `admission-recheck`) ends the allocation and
+        keeps the request, which backs off if it keeps failing (`_record_emergency_retry`)."""
         canonical = self._canonical
         if canonical is None:
             return None
@@ -5236,6 +6631,7 @@ class Controller:
         if current is None or current["state"] not in (BATCH_OPEN, BATCH_HEAD):
             return None  # cancelled while the probe ran
         if inserted:
+            self._clear_emergency_retry(row["id"], now)
             return current
         fresh = self.store.row("inputs", {"id": row["id"]}) or row
         refused = None
@@ -5248,8 +6644,92 @@ class Controller:
         if refused is not None:
             self._end_emergency(current, "empty-allocation", now, refused=refused)
         else:
-            self._end_emergency(current, "empty-allocation", now, keep_request=True)
+            reason = str(fresh["last_probe"] or "") or "the probe inserted nothing"
+            self._end_emergency(current, "empty-allocation", now, keep_request=True, retry_reason=reason)
         return None
+
+    def _emergency_retry(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """The request's empty-allocation streak (`evidence.emergency.retry`) for its accepted head, or
+        None: no streak, or one recorded for an earlier head."""
+        record = loads(row["evidence"], {}).get("emergency") or {}
+        retry = record.get("retry")
+        if not isinstance(retry, dict) or retry.get("head_sha") != row["head_sha"]:
+            return None
+        return retry
+
+    def _record_emergency_retry(self, row: dict[str, Any], reason: str, now: float) -> None:
+        """Count a failed attempt to build the request's emergency batch (an empty allocation without a
+        refusal, a singleton replay error) and set when the next one may start.
+
+        The first retries on the next pass (a transient failure clears then); from the second in a row
+        for the same accepted head the request backs off exponentially, and the streak raises one
+        journal entry and one progress alert, not one per attempt. Joins the caller's transaction."""
+        fresh = self.store.row("inputs", {"id": row["id"]})
+        if fresh is None or not self._emergency_requested(fresh):
+            return
+        previous = self._emergency_retry(fresh) or {}
+        failures = int(previous.get("failures") or 0) + 1
+        delay = (
+            0 if failures < 2 else min(EMERGENCY_RETRY_CAP_SECONDS, EMERGENCY_RETRY_BASE_SECONDS * 2 ** (failures - 2))
+        )
+        reason = reason[:200]
+        retry = {
+            "head_sha": fresh["head_sha"],
+            "failures": failures,
+            "since": previous.get("since", now),
+            "last_at": now,
+            "next_at": now + delay,
+            "reason": reason,
+            "alerted_at": previous.get("alerted_at"),
+        }
+        evidence = loads(fresh["evidence"], {})
+        with self.store.transaction():
+            if failures >= 2 and retry["alerted_at"] is None:
+                retry["alerted_at"] = now
+                self.store.journal(
+                    now, "emergency-backoff", None, number=fresh["number"], failures=failures, reason=reason
+                )
+                self._count("emergency_backoffs")
+                marker = (
+                    "tauceti-queue-"
+                    + hashlib.sha256(
+                        f"emergency-backoff:{fresh['id']}:{fresh['head_sha']}:{retry['since']}".encode()
+                    ).hexdigest()[:24]
+                )
+                lines = [
+                    f"**Tau Ceti merge queue: emergency request #{fresh['number']} backs off**",
+                    "",
+                    f"Why: {escalation.quote(f'{failures} attempts in a row to build its batch failed: {reason}', 500)}",
+                    "What the queue did: kept the request and retries with exponential backoff "
+                    f"(at most {EMERGENCY_RETRY_CAP_SECONDS} s); one alert for this streak.",
+                ]
+                if self.public_url:
+                    lines += ["", f"Status: {self.public_url.rstrip('/')}/status"]
+                lines += ["", f"Alert ID: {marker}"]
+                self._enqueue(
+                    "progress-alert",
+                    f"progress-alert:emergency-backoff:{fresh['id']}:{fresh['head_sha']}:{retry['since']}",
+                    {"marker": marker, "content": "\n".join(lines)},
+                )
+            evidence["emergency"]["retry"] = retry
+            self.store.update("inputs", {"id": fresh["id"]}, evidence=dumps(evidence))
+
+    def _clear_emergency_retry(self, input_id: int, now: float) -> None:
+        """The request's allocation inserted its member: its empty-allocation streak is over."""
+        row = self.store.row("inputs", {"id": input_id})
+        if row is None:
+            return
+        evidence = loads(row["evidence"], {})
+        record = evidence.get("emergency")
+        if not isinstance(record, dict) or "retry" not in record:
+            return
+        retry = record.pop("retry")
+        with self.store.transaction():
+            self.store.update("inputs", {"id": input_id}, evidence=dumps(evidence))
+            if isinstance(retry, dict) and retry.get("alerted_at") is not None:
+                self.store.journal(
+                    now, "emergency-backoff-cleared", None, number=row["number"], failures=retry.get("failures")
+                )
 
     def _emergency_singleton(self, row: dict[str, Any], owner: dict[str, Any], now: float) -> dict[str, Any] | None:
         """Build the emergency batch for a PR inserted in open batch `owner` (the prospective singleton).
@@ -5262,6 +6742,7 @@ class Controller:
             return None  # refused, or something moved while the replay ran; the next pass tries again
         with self.store.transaction():
             batch = self._insert_singleton(row, owner, built, now)
+        self._clear_emergency_retry(row["id"], now)
         return self.store.row("batches", {"id": batch["id"]})
 
     def _singleton_chain(self, row: dict[str, Any], owner: dict[str, Any], now: float) -> dict[str, Any] | None:
@@ -5278,18 +6759,21 @@ class Controller:
         result: chain.ChainResult | None = None
         gaps: list[tuple[str, str]] = []
         scope_supported = True
+        grants = self._batch_grants(None, row)
         try:
             with self._lock.unlocked():
                 if not self._fetch_head(row["number"], row["head_sha"]):
                     raise chain.ChainError(f"accepted head {row['head_sha']} is not available")
                 result = chain.build(self.clone, canonical, [member], chain_id=chain_id)
-                gaps, _, scope_supported = self._replay_preflight(canonical, canonical, result)
+                gaps, _, scope_supported = self._replay_preflight(canonical, canonical, result, grants)
         except chain.ChainError as error:
             failure = error
         finally:
             chain.delete_chain_ref(self.clone, chain_id)
         if failure is not None:
-            self.store.journal(now, "emergency-build-error", owner["id"], number=row["number"], error=str(failure))
+            with self.store.transaction():
+                self.store.journal(now, "emergency-build-error", owner["id"], number=row["number"], error=str(failure))
+                self._record_emergency_retry(row, f"emergency-build-error: {failure}", now)
             self._reasons.append(f"emergency batch for #{row['number']} could not be built: {failure}")
             return None
         assert result is not None
@@ -5650,6 +7134,7 @@ class Controller:
         now: float,
         *,
         keep_request: bool = False,
+        retry_reason: str | None = None,
         refused: str | None = None,
         actor: str | None = None,
     ) -> None:
@@ -5657,8 +7142,8 @@ class Controller:
 
         In one transaction: its members leave it (`_return_members`, so `_emergency_exit`: back to a
         live displaced slot, else waiting at the original age); an input its own probe holds reserved
-        waits again; the request is cleared unless `keep_request` (a transient `empty-allocation`, retried
-        next pass); its open tasks are superseded and its claims released; pre-rebases onto its tips are
+        waits again; the request is cleared unless `keep_request` (an `empty-allocation` without a refusal,
+        retried; with `retry_reason` it counts towards the request's backoff, `_record_emergency_retry`); its open tasks are superseded and its claims released; pre-rebases onto its tips are
         discarded; it is removed; and a durable cancel intent is written for every unsettled attempt of
         it at any version (`_write_cancel_intents`). The intents are then settled at once."""
         input_id = self._emergency_input(batch)
@@ -5677,6 +7162,8 @@ class Controller:
                     row = self.store.row("inputs", {"id": row["id"]}) or row
                 if not keep_request and self._emergency_requested(row):
                     self._clear_emergency_request(row)
+                elif retry_reason is not None and self._emergency_requested(row):
+                    self._record_emergency_retry(row, retry_reason, now)
             for stale in self.store.rows("tasks", {"batch_id": batch["id"], "state": TASK_OPEN}):
                 self.store.update(
                     "tasks", {"id": stale["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution="emergency-ended"
@@ -5722,7 +7209,7 @@ class Controller:
             looked_up
             and not attempt["run_id"]
             and attempt["dispatch_state"] in ("accepted", "legacy")
-            and now - (attempt["sent_at"] or attempt["dispatched_at"]) >= int(self.setting("dispatch_timeout_seconds"))
+            and now - (attempt["sent_at"] or attempt["dispatched_at"]) >= self._dispatch_timeout(now)
         )
 
     def _write_cancel_intent(
@@ -5962,6 +7449,7 @@ class Controller:
                 **self._public_pull_identity(row["number"]),
                 "state": row["state"],
                 **{key: record.get(key) for key in ("actor", "requested_at", "surface", "reason")},
+                "retry": self._emergency_retry_status(row),
             }
 
         batch = self._emergency_batch()
@@ -5996,6 +7484,31 @@ class Controller:
             ],
         }
 
+    def _emergency_retry_status(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """`status.emergency`'s view of a request's empty-allocation streak, or None."""
+        retry = self._emergency_retry(row)
+        if retry is None:
+            return None
+        return {key: retry.get(key) for key in ("failures", "reason", "since", "last_at", "next_at")}
+
+    def _emergency_alerts(self, now: float) -> list[str]:
+        """One status alert per emergency request backing off after repeated empty allocations."""
+        alerts = []
+        for row in self._flagged_inputs():
+            retry = self._emergency_retry(row)
+            if retry is None or retry.get("alerted_at") is None:
+                continue
+            alerts.append(
+                f"emergency request #{row['number']}: {retry['failures']} failed attempts in a row to build its batch since "
+                f"{repair_stall.clock(retry['since'])} ({retry['reason']}); "
+                + (
+                    f"next allocation at {repair_stall.clock(retry['next_at'])}"
+                    if now < retry["next_at"]
+                    else "next allocation on the next pass"
+                )
+            )
+        return alerts
+
     # --- sealing -----------------------------------------------------------------------------------
 
     def _seal(self, now: float) -> None:
@@ -6007,8 +7520,19 @@ class Controller:
             self._seal_successor(now)
             return
         # The emergency batch is staged ahead of every open batch (`_emergency_ready`), and the
-        # control-file lane batch next (`_lane_ready`): it never waits behind an ordinary batch.
-        batch = self._emergency_ready() or self._lane_ready() or self._open_batch()
+        # control-file lane batch next (`_lane_ready`), unless it yields its turn once to an ordinary
+        # batch whose preparation it would otherwise discard (`_lane_yields_to`).
+        batch = self._emergency_ready()
+        yielded_to = None
+        if batch is None and (lane := self._lane_ready()) is not None:
+            yielded_to = self._lane_yields_to(lane)
+            batch = lane if yielded_to is None else yielded_to
+            if yielded_to is not None:
+                self._reasons.append(
+                    f"control-file lane batch {lane['id']} goes after open batch {yielded_to['id']}, "
+                    f"whose preparation on main it would discard"
+                )
+        batch = batch or self._open_batch()
         if batch is None or not self._members(batch["id"]):
             return
         blocked = self._seal_blocked(batch)
@@ -6021,8 +7545,70 @@ class Controller:
                 self._seal_successor(now)
             self._reasons.append(reason)
             return
-        self._make_head(batch, now)
+        with self.store.transaction():  # the yield is recorded with the seal, or neither happens
+            self._make_head(batch, now)
+            if yielded_to is not None:
+                self._record_lane_yield(lane, batch, now)
         self._seal_successor(now)
+
+    def _lane_yields_to(self, lane: dict[str, Any]) -> dict[str, Any] | None:
+        """The ordinary open batch the ready lane batch lets go first, or None when the lane goes now.
+
+        Decision 330 B. A lane head lands on `main` ahead of the next ordinary batch, so that batch's
+        preparation on `main` (the tip the previous head landed as, or its own base when that is
+        still `main`) is carried by replay onto the lane and must be verified again: about one prepare (1504 lost 62 minutes for one PR on 4 Dec, 1554
+        overtook a preparation 65 minutes in on 6 Dec). So the lane waits behind the batch when its
+        preparation on `main` is finished (`pre_rebase_prepared` is its pre-rebased tip) or claimed by
+        a worker. A claimed one has normally run for at least the previous head's CI round (it starts
+        before that head is sent), so most of it is done; an unclaimed task or a preparation on an
+        older tip has nothing left to lose and does not hold the lane.
+
+        The lane yields at most once (`state:control_lane_yielded`), so it goes right after that
+        batch and is never starved by later preparations; `_pre_rebased_prepare_blocked` holds the
+        preparation of the batch after it on its tip, which the lane would discard in turn. Off with
+        `control_lane_yields_to_prepared`; an emergency request still goes ahead of both."""
+        if not self.setting("control_lane_yields_to_prepared"):
+            return None
+        yielded = self._state("control_lane_yielded") or {}
+        if yielded.get("lane") == lane["id"]:
+            return None
+        batch = self._open_batch()
+        canonical = self._canonical
+        if batch is None or canonical is None or not self._members(batch["id"]):
+            return None
+        if (
+            batch["pre_rebase_state"] in PRE_REBASE_USABLE
+            and batch["pre_rebase_onto"] == canonical
+            and batch["pre_rebase_tip"]
+            and batch["pre_rebase_prepared"] == batch["pre_rebase_tip"]
+        ):
+            return batch
+        if batch["base"] == canonical and batch["prepared_version"] == batch["version"]:
+            return batch  # prepared on its own base, which is `main` (no head moved it since)
+        for task in (self._open_pre_rebased_prepare(batch), self._open_own_base_prepare(batch)):
+            on_main = task is not None and (
+                task["onto"] == canonical if self._pre_rebased_prepare(task) else batch["base"] == canonical
+            )
+            if on_main and self._active_claims(batch["id"], task_id=task["id"]):
+                return batch
+        return None
+
+    def _record_lane_yield(self, lane: dict[str, Any], batch: dict[str, Any], now: float) -> None:
+        """Record that `lane` let `batch` become the head first; it goes next (`_lane_yields_to`)."""
+        self._set_state("control_lane_yielded", {"lane": lane["id"], "to": batch["id"]})
+        self._count("control_lane_yields")
+        self.store.journal(now, "control-lane-yielded", lane["id"], to=batch["id"])
+
+    def _lane_waits_behind(self) -> dict[str, Any] | None:
+        """The ready lane batch when it has used its one yield, so it is the next head after the
+        running one and any emergency batch; else None."""
+        if not self.setting("control_lane_yields_to_prepared"):
+            return None
+        yielded = self._state("control_lane_yielded") or {}
+        lane = self._lane_ready()
+        if lane is None or yielded.get("lane") != lane["id"]:
+            return None
+        return lane
 
     def _seal_blocked(self, batch: dict[str, Any]) -> tuple[str, bool] | None:
         """Why `batch` cannot become the head now, and whether that is a claim on it; None when it can."""
@@ -6031,6 +7617,11 @@ class Controller:
         blocked = self._external_head_blocks_sealing()
         if blocked:
             return blocked, False
+        if batch["urgent"] == URGENT_EMERGENCY and (input_id := self._emergency_input(batch)) is not None:
+            row = self.store.row("inputs", {"id": input_id})
+            if row is not None and bump_auto.automatic(row) and not bump_auto.vouches(self, row, row["head_sha"]):
+                # An automatic bump being withdrawn, or no longer what the attempt approved (`bump_auto`).
+                return f"emergency batch {batch['id']} is an automatic bump no longer vouched for", False
         if self._active_claims(batch["id"]):
             # Keep the batch open while its owner prepares or pre-rebases it. Adoption uses the
             # ordinary open-batch validation, and the next head keeps the completed work.
@@ -6159,6 +7750,7 @@ class Controller:
                 # Like the emergency batch, the lane head goes ahead of the batch pre-rebased onto the
                 # previous head: claimed successor work may still submit onto that tip.
                 self._preserve_successor_tasks(now)
+                self._clear_state("control_lane_yielded")
                 self.store.journal(now, "control-lane-head", batch["id"], version=batch["version"])
             if self._canonical is not None and not self._unsealed_batches():
                 self._create_open_batch(self._canonical, now)
@@ -6216,6 +7808,12 @@ class Controller:
         assert canonical is not None
         task_claims = [c for c in self._active_claims(head["id"]) if c["task_id"] is not None]
         if task_claims:
+            active = self._open_task(head)
+            if head["base"] != canonical and active is not None and self._proactive_check(active):
+                # The head is about to be rebased, so its tip changes: a parallel check of the old tip
+                # would only hold the rebase up. Take it back; the rebased tip gets its own check.
+                self._supersede_parallel_check(head, active, "head-rebasing", now)
+                return
             if head["base"] != canonical:
                 self._cancel_superseded_runs(head["id"], now, reason="canonical advanced; rebase waits for worker")
             # A speculative repair runs alongside its own candidate CI, whose observation
@@ -6255,8 +7853,14 @@ class Controller:
                 f"head {head['id']} waits for an authorized worker to claim {task['kind']} task {task['id']}"
             )
             return
+        if not self._successor_before_dispatch(head, now):
+            return
+        head = self._head() or head
         self._ci(head, now)
         self._schedule_predicted_repair(head, now)
+        head = self._head() or head
+        if head["state"] == BATCH_HEAD:
+            self._schedule_parallel_check(head, now)
 
     def _rebase_head(self, head: dict[str, Any], canonical: str, now: float) -> bool:
         """Replay the head onto the canonical commit; True when it is now based there."""
@@ -6314,6 +7918,12 @@ class Controller:
             return True
         conflict = result.conflict
         diagnostics = self._conflict_diagnostics(result, canonical)
+        pre_rebased = self._pre_rebased_chain(head)
+        if pre_rebased is not None:
+            # Its pre-rebase did not carry onto `main` or take the members inserted since: the worker
+            # reuses its resolutions and resolves only what is left (`seed_pre_rebased`).
+            self._retain(self.pre_rebased_ref(head["id"], pre_rebased["tip"]), pre_rebased["tip"])
+            diagnostics.append(pre_rebased)
         with self.store.transaction():
             self._release_claim(claim, "conflict", now)
             self.store.journal(
@@ -6323,10 +7933,28 @@ class Controller:
                 onto=canonical,
                 source_pr=conflict.source_pr if conflict else None,
                 landed_on_base=result.landed_on_base,
+                pre_rebased=pre_rebased["tip"] if pre_rebased else None,
             )
         self._create_task(head, "rebase_conflict", canonical, diagnostics, now)
         self._reasons.append(f"head {head['id']} needs an agent to resolve the rebase conflict")
         return False
+
+    def _pre_rebased_chain(self, head: dict[str, Any]) -> dict[str, Any] | None:
+        """The `pre_rebased_chain` diagnostic of the head's head-time `rebase_conflict` task: its usable
+        pre-rebase, which `_seal_from_pre_rebase` could not use because it does not replay onto `main`
+        or the members inserted since do not replay onto it. Its chain `base..tip` holds the agent's
+        resolutions of the same members on the earlier target, which the worker reuses wherever they
+        still apply, resolving only the remaining conflicts. None when there is no such pre-rebase."""
+        tip, source = head["pre_rebase_tip"], head["pre_rebase_source"]
+        if (
+            head["pre_rebase_state"] not in PRE_REBASE_USABLE
+            or not tip
+            or not head["pre_rebase_onto"]
+            or not source
+            or not chain.is_ancestor(self.clone, source, head["tip"])
+        ):
+            return None
+        return {"kind": "pre_rebased_chain", "base": head["pre_rebase_onto"], "tip": tip, "source": source}
 
     @staticmethod
     def _conflict_diagnostics(result: chain.ChainResult, onto: str) -> list[dict[str, Any]]:
@@ -6366,6 +7994,13 @@ class Controller:
         of the batch's two background kinds (`BACKGROUND_TASKS`): it waits while a worker holds the
         batch's `pre_rebase` task, since adopting it rewrites the chain that task works on, and it
         supersedes an unclaimed one, which `_pre_rebase` recreates from the prepared chain.
+
+        While the next head's pre-rebased preparation (the critical prepare, `_critical_prepare`) is
+        claimed or about to be, no own-base preparation is created and no batch is replayed onto `main`
+        for one, and `_claimable_tasks` offers neither those preparations nor open batches' rebases
+        onto `main`: on tauchonki2 they took a worker and Lean jobs beside the head's prepare for 1.5
+        to 3 h and were superseded unused (ref-563). One already claimed runs on. The setting itself
+        stays on, since `_pre_rebased_prepare_blocked` requires it.
         """
         for task in self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_PREPARE}):
             batch = self.store.row("batches", {"id": task["batch_id"]})
@@ -6396,16 +8031,33 @@ class Controller:
         if not self.setting("prepare_open_batches") or self._state("inference_hold"):
             return
         staging = self._staging_batches()
+        head = self._head()
         for index, batch in enumerate(staging):
             successor = self._open_batch()
-            if (
-                self.setting("prepare_pre_rebased")
-                and successor
-                and successor["id"] == batch["id"]
-                and self._pre_rebase_blocked(self._head()) is None
-            ):
-                # Prepare this successor on its intended parent. Starting another
-                # own-base pass would serialize two full builds and rewrite repairs.
+            behind = bool(self._canonical) and batch["base"] != self._canonical
+            if successor and successor["id"] == batch["id"]:
+                if self.setting("pre_rebase_enabled") and self._pre_rebase_blocked(head) is None:
+                    # Pre-rebased onto the head's tip instead. Starting another own-base pass would
+                    # serialize two full builds and rewrite the chain under the pre-rebase.
+                    continue
+                if behind and self._successor_rebase_held(head):
+                    # R1 (decision 153): a rebase onto `main` started now would block the pre-rebase
+                    # onto the head's tip until it finished, and go stale when the head lands.
+                    self._note_reason(
+                        f"open batch {batch['id']}: no rebase onto main; it is pre-rebased onto the head's tip"
+                    )
+                    continue
+            if index == 1 and self._overlap_onto(batch) is not None:
+                # Pre-rebased onto the next batch's pre-rebased chain instead (`_pre_rebase_behind_next`),
+                # as the next batch is onto the head's tip: an own-base pass would rewrite the chain under it.
+                continue
+            if index == 1 and behind and self.setting("pre_rebase_enabled") and self._handoff_window(head):
+                # R2 (decision 153): in the handoff window this batch is about to become the next batch,
+                # whose rebase onto `main` R1 holds; started now, it would block its pre-rebase (465, 477
+                # and 484 in November).
+                self._note_reason(
+                    f"open batch {batch['id']}: no rebase onto main until the head is dispatched (handoff window)"
+                )
                 continue
             if self._retained_tasks(batch):
                 continue  # its retained work as the evicted head owns the chain
@@ -6416,6 +8068,14 @@ class Controller:
             ):
                 # Behind an evicted batch: its pre-rebase onto that batch's tip is carried when the
                 # evicted batch returns; an own-base preparation would rewrite the chain under it.
+                continue
+            # Read again for every batch: `_onto_canonical` releases the lock while it replays.
+            critical = self._critical_prepare()
+            if critical is not None:
+                self._note_reason(
+                    f"open batch {batch['id']}: no own-base preparation or rebase onto main while the next "
+                    f"head's preparation (task {critical['id']}) is open"
+                )
                 continue
             if not self._prepare_due(batch, now):
                 if batch["prepared_version"] == batch["version"]:
@@ -6438,6 +8098,8 @@ class Controller:
                 continue
             if not self._onto_canonical(batch, now):
                 continue
+            if self._critical_prepare() is not None:
+                continue  # claimed or created while the replay ran unlocked: next pass
             batch = self.store.row("batches", {"id": batch["id"]})
             if pre_rebase is not None:
                 with self.store.transaction():
@@ -6447,6 +8109,48 @@ class Controller:
                     )
             self._create_task(batch, TASK_PREPARE, batch["base"], [], now)
             self._note_reason(f"open batch {batch['id']} waits for a worker to prepare it")
+
+    def _critical_prepare(self) -> dict[str, Any] | None:
+        """The open preparation of a pre-rebased chain (the next head's, the queue's critical path, which
+        the workers boost: `repair_lean_budget`) that a worker holds the claim of, or that is current
+        and so about to be claimed (also while its ref is still being published, `_ref_publishing`);
+        None when there is none. Own-base preparations wait for it (`_prepare_open_batches`)."""
+        for claim in self._active_task_claims():
+            if claim["operation"] != f"task:{TASK_PREPARE}":
+                continue
+            task = self.store.row("tasks", {"id": claim["task_id"]})
+            if task is not None and task["state"] == TASK_OPEN and self._pre_rebased_prepare(task):
+                return task
+        for task in self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_PREPARE}):
+            if not self._pre_rebased_prepare(task):
+                continue
+            batch = self.store.row("batches", {"id": task["batch_id"]})
+            if batch is not None and self._pre_rebased_prepare_current(task, batch):
+                return task
+        return None
+
+    def _successor_rebase_held(self, head: dict[str, Any] | None) -> bool:
+        """R1 (decision 153): whether the next batch, when behind `main`, gets no rebase onto `main` (and so
+        no own-base preparation), because it is to be pre-rebased onto the head's tip. That holds while
+        pre-rebase is on and the head has not failed CI on the source: before the head is dispatched,
+        during its own rebase, while its CI runs, and in the handoff window with no head. After a
+        source failure the head's repair may take hours, and a rebase onto `main` is useful meanwhile."""
+        if not self.setting("pre_rebase_enabled"):
+            return False
+        if head is None:
+            return True
+        attempt = self._current_attempt(head)
+        return attempt is None or attempt["outcome"] != OUTCOME_SOURCE_FAILURE
+
+    def _handoff_window(self, head: dict[str, Any] | None) -> bool:
+        """R2 (decision 153): the stretch from one head landing until the next head is first dispatched:
+        no head, or a head with no dispatched CI attempt at any version."""
+        if head is None:
+            return True
+        return not self.store.query(
+            "SELECT 1 FROM ci_attempts WHERE batch_id=? AND dispatch_state NOT IN ('prepared', 'rejected') LIMIT 1",
+            (head["id"],),
+        )
 
     def _stale_prepare(self, task: dict[str, Any]) -> bool:
         """An own-base `prepare` task on a base other than the canonical commit."""
@@ -6663,9 +8367,11 @@ class Controller:
         Only a head whose chain is submitted and validated and is waiting for (or has) its CI verdict
         qualifies: it is based on the canonical commit (rebased, or adopted from a task), has no open
         task and no claim, and its current version has a dispatched attempt that has not failed on
-        the source. Before that the head's own conflicts and build are unsettled, and a replay onto
-        it would inherit them; after a source failure its tip is about to change. The stacked pair is
-        never built here, and nothing done to the open batch is a CI verdict.
+        the source, or its tip passed its own verification and only the send is outstanding
+        (`_verified_awaiting_dispatch`, decision 330). Before that the head's own conflicts and build
+        are unsettled, and a replay onto it would inherit them; after a source failure its tip is
+        about to change. The stacked pair is never built here, and nothing done to the open batch is a
+        CI verdict.
         """
         if head is None:
             return "no head"
@@ -6685,15 +8391,353 @@ class Controller:
             or attempt["head_sha"] != head["tip"]
             or attempt["dispatch_state"] in {"prepared", "rejected"}
         ):
+            if self._verified_awaiting_dispatch(head, attempt):
+                return None
             return f"head {head['id']} v{head['version']} is not dispatched"
         if attempt["outcome"] not in (OUTCOME_PENDING, OUTCOME_PASS, OUTCOME_INFRASTRUCTURE):
             return f"head {head['id']} CI attempt {attempt['id']} is {attempt['outcome']}"
         return None
 
+    def _verified_awaiting_dispatch(self, head: dict[str, Any], attempt: dict[str, Any] | None) -> bool:
+        """The head's tip passed its own verification (`_head_tip_verified`) and only its CI request is
+        still to be sent: no attempt for the tip yet, or one prepared and not yet sent.
+
+        Such a head's chain and build are settled, so `_pre_rebase_blocked` lets the next batch be
+        replayed and prepared on its tip without waiting for the send (decision 330). The send takes
+        minutes of source and GitHub I/O (4 to 8 min per head in Dec 2026), the tip does not change at
+        it, and the next batch's preparation is the long pole of each landing cycle. A tip no worker
+        verified (an unchecked lane tip, a rebased head) still waits for its dispatch, as does a
+        rejected send and everything while `publication_enabled` is off."""
+        if not self.setting("publication_enabled") or not self._head_tip_verified(head):
+            return False
+        current = attempt is not None and attempt["head_sha"] == head["tip"]
+        return not current or attempt["dispatch_state"] == "prepared"
+
+    def _successor_before_dispatch(self, head: dict[str, Any], now: float) -> bool:
+        """Run the next batch's pre-rebase and the preparation of its pre-rebased chain before `_ci`
+        sends the CI request of a head that `_verified_awaiting_dispatch` allows; False when the head
+        changed meanwhile and the send should wait for the next pass.
+
+        `_reconcile_head` calls it once the head is based on the canonical commit, which is when a
+        head sealed from its prepared pre-rebase gets its verified tip (`_seal_from_pre_rebase`). The
+        send runs in the same pass and the pass waits for it, so without this the successor's
+        `prepare` task would be created, and claimed, only once the send returned. The outbox is
+        drained when anything was created, so the refs a worker fetches for the task are on GitHub
+        before the send starts. The later steps of the pass run as before and find nothing more to do."""
+        if not self._verified_awaiting_dispatch(head, self._current_attempt(head)):
+            return True
+        before = self.store.row("tasks", {"repository": self.repository}, order="id DESC")
+        self._discard_unverified_pre_rebase(now)
+        self._pre_rebase(now)
+        self._prepare_pre_rebased(now)
+        after = self.store.row("tasks", {"repository": self.repository}, order="id DESC")
+        if (after or {}).get("id") == (before or {}).get("id"):
+            return True
+        self._drain_outbox(self.clock())
+        current = self._head()
+        return current is not None and all(
+            current[key] == head[key] for key in ("id", "state", "version", "tip", "base")
+        )
+
     def _pre_rebase_target(self) -> str | None:
         """What the oldest open batch is pre-rebased onto: the head's tip, or `main` when no head is left."""
         head = self._head()
         return head["tip"] if head is not None else self._canonical
+
+    @staticmethod
+    def _locally_verified(worker_notes: str, tip: str) -> bool:
+        """The submission's `local_verification` note says the worker's own latest verification of
+        exactly `tip` (whole-library build, audits and lints) passed."""
+        try:
+            notes = loads(worker_notes, {})
+        except ValueError:
+            return False
+        note = notes.get("local_verification") if isinstance(notes, dict) else None
+        return isinstance(note, dict) and note.get("tip") == tip and note.get("checks_passed") is True
+
+    @staticmethod
+    def _notes_attestation(worker_notes: Any, tip: str) -> str | None:
+        """The submission's (or a clean release's) `attestation` of exactly `tip` as stored JSON, else None.
+        Whether it counts is `_attestation_problem`'s, at the time it is used."""
+        notes = worker_notes
+        if isinstance(notes, str):
+            try:
+                notes = loads(notes, {})
+            except ValueError:
+                return None
+        note = notes.get("attestation") if isinstance(notes, dict) else None
+        if not isinstance(note, dict) or note.get("tip") != tip or note.get("schema") != ATTESTATION_SCHEMA:
+            return None
+        return dumps(note)
+
+    def _attestation_problem(self, stored: str | None, tip: str, batch_id: int | None) -> str | None:
+        """Why the stored attestation does not let the worker's verification of `tip` stand in for staging's
+        checks (decision 200); None when it does. It must be of exactly `tip` and its tree, have run every
+        check with the whole-library lint inside the build sandbox, have taken its TauCetiTools pin and
+        policy files from a commit whose `tauceti.toml` and `scripts/` are `main`'s now, and have built from
+        batch `batch_id`'s own artifact pool seeded only with outputs that land with it (decision 202,
+        `_pool_problem`)."""
+        note = loads(stored, None) if stored else None
+        if not isinstance(note, dict) or note.get("schema") != ATTESTATION_SCHEMA:
+            return "no attestation"
+        if note.get("tip") != tip:
+            return "the attestation is of another tip"
+        tree = chain._git(self.clone, "rev-parse", f"{tip}^{{tree}}")
+        if tree.returncode != 0 or note.get("tree") != tree.stdout.strip():
+            return "the attestation names another tree"
+        if note.get("sandbox") is not True:
+            return "the verification ran outside the build sandbox"
+        if note.get("verifier_isolated") is not True:
+            return "the verification's scripts and drivers were writable by candidate code"
+        if note.get("lint_scope") != "full":
+            return "the verification did not run the whole-library lint"
+        policy = note.get("policy_commit")
+        if not isinstance(policy, str) or not policy or self._canonical is None:
+            return "the verification used the candidate's own tools and policy"
+        for path in ATTESTED_POLICY_PATHS:
+            ours = chain._git(self.clone, "rev-parse", f"{self._canonical}:{path}")
+            theirs = chain._git(self.clone, "rev-parse", f"{policy}:{path}")
+            if ours.returncode != 0 or theirs.returncode != 0 or ours.stdout != theirs.stdout:
+                return f"the verification's {path} is not {self.canonical_branch}'s"
+        from .repair_audit import Unavailable, parse_tools_pin
+
+        shown = chain._git(self.clone, "show", f"{self._canonical}:tauceti.toml")
+        try:
+            repo, ref = parse_tools_pin(shown.stdout if shown.returncode == 0 else "")
+        except Unavailable:
+            return f"{self.canonical_branch} names no TauCetiTools pin"
+        commit = str(note.get("tools_commit") or "")
+        # A `main` pin is resolved when the checks run, as staging's reusable workflow resolves it; either
+        # way the attestation names the exact commit.
+        exact = re.fullmatch(re.escape(repo) + r"@([0-9a-f]{40})", commit)
+        if exact is None or (ref != "main" and exact[1] != ref):
+            return "the verification used another TauCetiTools"
+        return self._pool_problem(note.get("artifact_pool"), tip, batch_id)
+
+    def _record_provenance(self, worker_notes: Any, tip: str, batch_id: int, now: float) -> None:
+        """Remember that the outputs a worker built for `tip` came from batch `batch_id`'s own pool seeded only
+        with outputs of clean provenance (`_pool_problem`, judged now), so a later batch's pool may be seeded
+        with `tip`'s published outputs. The submission's (or clean release's) `artifact_pool` says which pool;
+        without one, or from a pool that does not qualify, nothing is recorded and `tip` never may be."""
+        notes = worker_notes
+        if isinstance(notes, str):
+            try:
+                notes = loads(notes, {})
+            except ValueError:
+                return
+        if not isinstance(notes, dict):
+            return
+        pool = notes.get("artifact_pool")
+        if pool is None and isinstance(notes.get("attestation"), dict):
+            pool = notes["attestation"].get("artifact_pool")
+        if self._pool_problem(pool, tip, batch_id) is None:
+            self.store.execute(
+                "INSERT OR IGNORE INTO output_provenance (tip, batch_id, recorded_at) VALUES (?, ?, ?)",
+                (tip, batch_id, now),
+            )
+
+    def _pool_problem(self, pool: Any, tip: str, batch_id: int | None) -> str | None:
+        """Why the artifact pool an attestation's build restored from could hold outputs another batch's code
+        wrote (decision 202); None when it could not. The pool must be the batch's own, every fetch into it
+        must have run with the read-only seed packages (otherwise it loaded configurations and executables
+        candidate code may have written, which could fetch or print anything), and every repair-cache
+        revision seeded into it must both land with `tip` or already have landed (an ancestor of `tip`, one
+        of the batch's own tips, a prepared tip of its own pre-rebased chain on code that lands with `tip`
+        (`_prepared_tips`), or the final tip of a landed batch) and have clean provenance itself
+        (`output_provenance`, `_record_provenance`): its outputs were built the same way. Another batch's
+        unlanded tip may carry outputs of members that never land; a tip built before decision 202, from
+        the pool every batch shared, may carry anything."""
+        if not isinstance(pool, dict) or pool.get("scope") != "batch":
+            return "the verification restored from an artifact pool shared across batches"
+        if batch_id is None or str(pool.get("batch_id")) != str(batch_id):
+            return "the verification restored from another batch's artifact pool"
+        seeds = pool.get("seeds")
+        if not isinstance(seeds, list):
+            return "the attestation does not list its artifact pool's seeds"
+        for seed in seeds:
+            revision = seed.get("revision") if isinstance(seed, dict) else None
+            if not isinstance(revision, str) or not re.fullmatch(r"(?:[0-9a-f]{40})?", revision):
+                return "the attestation lists an invalid artifact pool seed"
+            if seed.get("packages") != "seed":
+                return "a fetch into the artifact pool ran with candidate-writable packages"
+            if seed.get("service") == UNAUDITED_SEED_SERVICE:
+                # Built by CI from candidate code whose audits or lints failed: never clean provenance, even
+                # when a worker's own outputs for the same revision are (`output_provenance` is by tip only).
+                return f"the artifact pool was seeded with {str(revision)[:12]}'s unaudited staging outputs"
+            if not revision:
+                continue  # Mathlib's own cache fetch, with the read-only seed: nothing of any batch's
+            if self.store.row("seeded_outputs", {"revision": revision}) is not None:
+                # Built outside every worker's batch pool, by an operator: never clean provenance (decision 298).
+                return f"the artifact pool was seeded with {revision[:12]}'s operator-seeded outputs"
+            if self.store.row("output_provenance", {"tip": revision}) is None:
+                return f"the artifact pool was seeded with {revision[:12]}'s outputs, whose own pool is not known clean"
+            if revision == tip or self.store.row("batch_tips", {"batch_id": batch_id, "tip": revision}) is not None:
+                continue
+            if self.store.row("batches", {"repository": self.repository, "tip": revision, "state": BATCH_LANDED}):
+                continue
+            if self._prepared_tips({"id": batch_id}, tip, only=revision):
+                continue  # the batch's own prepared chain on code that lands with `tip`
+            if chain._git(self.clone, "merge-base", "--is-ancestor", revision, tip).returncode == 0:
+                continue
+            return f"the artifact pool was seeded with {revision[:12]}'s outputs, which do not land with this tip"
+        return None
+
+    def _head_tip_verified(self, head: dict[str, Any] | None) -> bool:
+        """The head's current tip has passed its own local verification, so a later batch may be
+        verified and repaired on it (decision 174): a worker verified exactly that tip clean
+        (`verified_tip`: the head's own task, or the preparation it sealed from unchanged), and CI has
+        not failed it on the source since. A tip no worker verified is not known-good. A CI pass alone
+        does not qualify: the head lands within minutes, and a preparation started then would only
+        hold up the seal. "Since" is durable (`_tip_failed`): a tip staged again unchanged after a
+        source failure, at a later version, stays not known-good."""
+        if head is None or not head["verified_tip"] or head["verified_tip"] != head["tip"]:
+            return False
+        return not self._tip_failed(head["tip"])
+
+    def _unchecked_lane_tip(self, head: dict[str, Any] | None) -> bool:
+        """Decision 299 C: the head is a control-file lane batch whose tip no worker has verified, which
+        the next batch may still be prepared on. A lane batch changes only control files and is never
+        repaired, and its local check loses the race to its own short staging run, so under decision
+        174 the batch after a lane landing was always staged unprepared. The exception covers exactly
+        that: an active lane's head on `main` whose tip CI has not failed on the source. When CI fails
+        it, `_discard_unverified_pre_rebase` discards the preparation (`head-failed`) as for any head."""
+        return (
+            head is not None
+            and head["lane"] == LANE_CONTROL
+            and head["urgent"] != URGENT_EMERGENCY
+            and self._control_lane_active()
+            and head["base"] == self._canonical
+            and not self._head_tip_verified(head)
+            and not self._tip_failed(head["tip"])
+            # Every member a control-file change that is never repaired: a lane batch staged as an
+            # ordinary one while the lane was off may have taken ordinary members.
+            and bool(members := self._active_members(head))
+            and all(self._control_input(self.store.row("inputs", {"id": m["input_id"]}) or {}) for m in members)
+        )
+
+    def _lane_dependency_broken(self, onto: str | None) -> bool:
+        """Work prepared on an unchecked lane tip `onto` (recorded in `state:unchecked_lane_tips`) whose
+        lane batch neither landed (its CI passed) nor is still the head with that tip under the
+        exception: an emergency evicted it, it was rebuilt or removed, or the lane was turned off.
+        Such work rests on a tip nobody verified and that will not land as it is."""
+        lane_id = (self._state("unchecked_lane_tips") or {}).get(onto or "")
+        if lane_id is None:
+            return False
+        lane = self.store.row("batches", {"id": lane_id})
+        if lane is not None and lane["state"] == BATCH_LANDED:
+            return False
+        head = self._head()
+        if head is not None and head["id"] == lane_id and head["tip"] == onto:
+            return not (self._unchecked_lane_tip(head) or self._head_tip_verified(head))
+        return True
+
+    def _prune_unchecked_lane_tips(self) -> None:
+        """Forget recorded lane tips no open batch's pre-rebase or open task is on any more."""
+        recorded = self._state("unchecked_lane_tips") or {}
+        if not recorded:
+            return
+        used = {b["pre_rebase_onto"] for b in self._open_batches()} | {
+            t["onto"] for t in self.store.rows("tasks", {"state": TASK_OPEN, "kind": TASK_PREPARE})
+        }
+        kept = {tip: lane for tip, lane in recorded.items() if tip in used}
+        if kept != recorded:
+            self._set_state("unchecked_lane_tips", kept)
+
+    def _head_tip_preparable(self, head: dict[str, Any] | None) -> bool:
+        """The next batch may be verified and repaired on the head's tip: it is known-good
+        (`_head_tip_verified`, decision 174), or it is an unchecked control-file lane tip
+        (`_unchecked_lane_tip`, decision 299 C)."""
+        return self._head_tip_verified(head) or self._unchecked_lane_tip(head)
+
+    def _unchecked_lane_onto(self, onto: str | None) -> int | None:
+        """The lane head's id when `onto` is the current head's tip and that tip is an unchecked lane tip."""
+        head = self._head()
+        if head is None or not onto or head["tip"] != onto or not self._unchecked_lane_tip(head):
+            return None
+        return head["id"]
+
+    def _tip_failed(self, tip: str | None) -> bool:
+        """CI ever failed `tip` on the source, at any version of any batch."""
+        return (
+            bool(tip)
+            and self.store.row("ci_attempts", {"head_sha": tip, "outcome": OUTCOME_SOURCE_FAILURE}) is not None
+        )
+
+    def _head_landing(self, head: dict[str, Any] | None) -> bool:
+        """The head's current tip has passed CI: it lands within minutes. No preparation of the next batch
+        on that tip starts or is newly claimed then (`_pre_rebased_prepare_blocked`, `_claimable_tasks`)."""
+        if head is None:
+            return False
+        attempt = self._current_attempt(head)
+        return attempt is not None and attempt["head_sha"] == head["tip"] and attempt["outcome"] == OUTCOME_PASS
+
+    def _pre_rebase_target_verified(self) -> bool:
+        """`_head_tip_verified` for `_pre_rebase_target`: `main` once no head is left (it landed)."""
+        head = self._head()
+        return head is None or self._head_tip_preparable(head)
+
+    def _pre_rebase_verification_work(self, batch: dict[str, Any]) -> bool:
+        """The batch's stored pre-rebase carries edits a preparation of the pre-rebased chain made
+        (`_adopt_prepared_pre_rebase`), not only a `pre_rebase` task's conflict resolutions."""
+        task_ids = {
+            edit.get("task_id")
+            for edit in loads(batch["pre_rebase_edits"], {}).values()
+            if isinstance(edit, dict) and edit.get("task_id")
+        }
+        return any((self.store.row("tasks", {"id": task_id}) or {}).get("kind") == TASK_PREPARE for task_id in task_ids)
+
+    def _discard_unverified_pre_rebase(self, now: float) -> None:
+        """Discard the verification and repair work an open batch's pre-rebase carries from a head tip
+        that is no longer known-good: CI failed that tip on the source (`_tip_failed`, durable, so it
+        holds for an evicted head and across a restaging of the same tip), or a repair round or rebase
+        moved the current head past it, or the current head's tip never passed its own verification
+        (decision 174). A pre-rebase with a preparation's edits is cleared, so the edits are never
+        carried to the next tip and a later batch never keeps changes made against the head's own
+        failures; `_pre_rebase` replays the batch afresh once the head allows it. One prepared clean
+        (no edits) keeps its chain and loses only its prepared and verified marks. A conflicts-only
+        pre-rebase is kept and carried as before."""
+        head = self._head()
+        for batch in self._open_batches():
+            onto = batch["pre_rebase_onto"]
+            if batch["pre_rebase_state"] not in PRE_REBASE_USABLE or not onto:
+                continue
+            edited = self._pre_rebase_verification_work(batch)
+            if not edited and not batch["pre_rebase_prepared"] and not batch["pre_rebase_verified"]:
+                continue
+            if self._tip_failed(onto):
+                reason = "head-failed"
+            elif self._lane_dependency_broken(onto):
+                reason = "lane-not-landed"
+            elif head is None or self.store.row("batch_tips", {"batch_id": head["id"], "tip": onto}) is None:
+                continue  # landed, or another batch's tip (an emergency or lane head went ahead): kept
+            elif onto != head["tip"]:
+                reason = "head-moved"
+            elif not self._head_tip_preparable(head):
+                reason = "head-unverified"
+            else:
+                continue
+            with self.store.transaction():
+                if edited:
+                    self._set_pre_rebase(batch, "", now)
+                else:
+                    self.store.update(
+                        "batches",
+                        {"id": batch["id"]},
+                        pre_rebase_prepared=None,
+                        pre_rebase_verified=None,
+                        pre_rebase_attestation=None,
+                    )
+                self._count("pre_rebase_verification_discarded")
+                self.store.journal(
+                    now,
+                    "pre-rebase-discarded",
+                    batch["id"],
+                    reason=reason,
+                    onto=onto,
+                    head_tip=head["tip"] if head is not None else None,
+                    chain_kept=not edited,
+                )
+        self._prune_unchecked_lane_tips()
 
     def _open_pre_rebase_task(self, batch: dict[str, Any]) -> dict[str, Any] | None:
         return self.store.row(
@@ -6707,7 +8751,7 @@ class Controller:
             task["state"] == TASK_OPEN
             and batch["state"] == BATCH_OPEN
             and chain.is_ancestor(self.clone, task["tip"], batch["tip"])
-            and task["onto"] in (self._pre_rebase_target(), self._preserved_onto(task))
+            and task["onto"] in (self._pre_rebase_target(), self._preserved_onto(task), self._overlap_onto(batch))
         )
 
     def _set_pre_rebase(
@@ -6721,14 +8765,21 @@ class Controller:
         source: str | None = None,
         edits: dict[str, Any] | None = None,
         prepared: bool = False,
+        verified: bool = False,
+        attestation: str | None = None,
     ) -> None:
         """Record (or with an empty `state`, clear) a batch's pre-rebase, keeping its chain under
         `pre_rebase_ref` in the clone and dropping the previous one. `pre_rebase_prepared` names the
         tip when `prepared` (a preparation of the chain was adopted) and is kept while the tip is the
-        one prepared; any other tip is unprepared."""
+        one prepared; any other tip is unprepared. `pre_rebase_verified` likewise names the tip when
+        `verified` (the worker's own verification of exactly that tip passed every check)."""
         current = self.store.row("batches", {"id": batch["id"]}) or batch
         kept = current.get("pre_rebase_prepared")
         prepared_tip = tip if prepared or (tip and kept == tip) else None
+        kept_verified = current.get("pre_rebase_verified")
+        verified_tip = tip if verified or (tip and kept_verified == tip) else None
+        # The attestation follows the verified mark: kept while the tip it names is the pre-rebase's.
+        attested = attestation if verified else (current.get("pre_rebase_attestation") if verified_tip else None)
         previous = (
             self.pre_rebase_ref(batch["id"], current["pre_rebase_onto"])
             if current.get("pre_rebase_tip") and current.get("pre_rebase_onto")
@@ -6749,6 +8800,8 @@ class Controller:
             pre_rebase_edits=dumps(edits or {}),
             pre_rebase_at=now if state else None,
             pre_rebase_prepared=prepared_tip if state else None,
+            pre_rebase_verified=verified_tip if state else None,
+            pre_rebase_attestation=attested if state and verified_tip else None,
         )
 
     def _supersede_pre_rebase_tasks(self, batch_id: int, resolution: str, now: float) -> int:
@@ -6768,6 +8821,8 @@ class Controller:
         tasks; the next pass replays from scratch. In normal operation only the first open batch has a
         pre-rebase, onto the head; a pre-rebase onto another batch's tip (the emergency lane) is kept."""
         tips = {row["tip"] for row in self.store.rows("batch_tips", {"batch_id": reshaped["id"]})} | {reshaped["tip"]}
+        if reshaped.get("pre_rebase_tip"):
+            tips.add(reshaped["pre_rebase_tip"])  # what the batch behind it is pre-rebased onto (decision 294)
         for batch in self._open_batches():
             if not batch["pre_rebase_state"] and self._open_pre_rebase_task(batch) is None:
                 continue
@@ -6783,11 +8838,12 @@ class Controller:
     def _supersede_stale_pre_rebase(self, now: float) -> None:
         """Supersede (releasing its claims) a `pre_rebase` task whose `onto` is no longer the head's tip,
         or whose batch has moved on; the replay is redone by `_pre_rebase` when the head allows it."""
+        self._retire_behind_next(now)
         for task in self.store.rows("tasks", {"state": TASK_OPEN, "kind": TASK_PRE_REBASE}):
             batch = self.store.row("batches", {"id": task["batch_id"]})
             if batch is None or batch["state"] != BATCH_OPEN or self._pre_rebase_task_current(task, batch):
                 continue
-            if self._preserve_across_head_round(task, batch, now):
+            if self._preserve_across_head_round(task, batch, now) or self._preserve_behind_next(task, batch, now):
                 continue
             with self.store.transaction():
                 self._supersede_pre_rebase_tasks(batch["id"], "head-moved", now)
@@ -6825,8 +8881,17 @@ class Controller:
         When that does not apply cleanly, or there is none, the batch's own chain is replayed onto the
         head's tip; a conflict becomes a `pre_rebase` task with the conflict evidence and the predicted
         cross-batch ripples. `_seal_from_pre_rebase` uses the result when the head lands.
+
+        Then the batch behind it is pre-rebased onto that batch's own pre-rebased chain
+        (`_pre_rebase_behind_next`), so its conflicts are resolved while the next batch is prepared
+        rather than after it seals.
         """
         self._supersede_stale_pre_rebase(now)
+        self._pre_rebase_next(now)
+        self._pre_rebase_behind_next(now)
+
+    def _pre_rebase_next(self, now: float) -> None:
+        """`_pre_rebase` for the oldest open batch, onto the head's tip."""
         batch = self._open_batch()
         if batch is None or not self._members(batch["id"]):
             return
@@ -6836,14 +8901,29 @@ class Controller:
         if self._retained_tasks(batch):
             self._note_reason(f"open batch {batch['id']} waits for its retained work as the evicted head")
             return
-        if self._open_rebase_task(batch) is not None:
+        head = self._head()
+        blocked = self._pre_rebase_blocked(head)
+        rebase = self._open_rebase_task(batch)
+        if rebase is not None and (blocked is not None or not self._take_over_rebase(batch, rebase, now)):
             self._note_reason(f"open batch {batch['id']} waits for its rebase onto main")
             return
-        head = self._head()
-        if self._pre_rebase_blocked(head) is not None:
+        if blocked is not None:
             return
         assert head is not None
-        onto = head["tip"]
+        self._replay_pre_rebase(batch, head["tip"], head, now)
+
+    def _replay_pre_rebase(
+        self, batch: dict[str, Any], onto: str, ahead: dict[str, Any], now: float, *, behind_next: bool = False
+    ) -> None:
+        """Bring `batch`'s pre-rebase onto `onto`, the tip of `ahead` (the head, or with `behind_next`
+        the next batch's pre-rebased chain, given as its `base` and `tip`): carry a usable one forward,
+        else replay the batch's own chain, and hand a conflict to a `pre_rebase` task."""
+        tagged = {"behind_next": ahead["id"]} if behind_next else {}
+        if behind_next:
+            # What `_retire_behind_next` checks the dependency against; a later write onto the head's
+            # tip (another `onto`) makes the record stale.
+            self._set_state(f"behind_next:{batch['id']}", {"ahead": ahead["id"], "onto": onto})
+        where = "the next batch's pre-rebased tip" if behind_next else "the head's tip"
         own_prepare = self._open_own_base_prepare(batch)
         if own_prepare and not self._active_claims(batch["id"], task_id=own_prepare["id"]):
             self._supersede_prepare(batch["id"], "pre-rebase", now, own_base_only=True)
@@ -6883,14 +8963,14 @@ class Controller:
                 self._set_pre_rebase(
                     batch, batch["pre_rebase_state"], now, tip=tip, onto=onto, source=batch["tip"], edits=edits
                 )
-                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=tip, carried=True)
+                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=tip, carried=True, **tagged)
             return
         assert result is not None
         if result.status == chain.CLEAN:
             with self.store.transaction():
                 self._set_pre_rebase(batch, PRE_REBASE_CLEAN, now, tip=result.tip, onto=onto, source=batch["tip"])
                 self._count("pre_rebases")
-                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=result.tip, carried=False)
+                self.store.journal(now, "pre-rebased", batch["id"], onto=onto, tip=result.tip, carried=False, **tagged)
             return
         conflict = result.conflict
         diagnostics = [
@@ -6901,14 +8981,17 @@ class Controller:
                 "paths": list(conflict.conflict_paths) if conflict else [],
                 "onto": onto,
                 "message": (
-                    f"replaying the open batch onto the head's tip {onto[:12]} conflicts at "
+                    f"replaying the open batch onto {where} {onto[:12]} conflicts at "
                     f"{conflict.source_pr if conflict else '?'}"
                 ),
                 "pending": [r.source_pr for r in result.commits if r.status == chain.PENDING],
                 "clean_prefix_tip": result.tip,
                 "landed_on_base": result.landed_on_base,
+                # The next batch whose pre-rebased chain `onto` is (`_pre_rebase_behind_next`), which
+                # `_preserve_behind_next` follows; absent for a pre-rebase onto the head's tip.
+                **tagged,
             },
-            self._cross_batch(head, batch),
+            self._cross_batch(ahead, batch),
         ]
         with self.store.transaction():
             self._set_pre_rebase(batch, PRE_REBASE_CONFLICT, now, onto=onto, source=batch["tip"])
@@ -6920,6 +9003,7 @@ class Controller:
                 source_pr=conflict.source_pr if conflict else None,
                 landed_on_base=result.landed_on_base,
                 waits_for_prepare=waiting,
+                **tagged,
             )
         if waiting is not None:
             # The agent resolves the conflict on the prepared chain: a preparation adopted later would
@@ -6929,8 +9013,303 @@ class Controller:
         prepared = self._prepare_outcome(batch)
         if prepared is not None:
             diagnostics.append(prepared)
-        self._create_task(batch, TASK_PRE_REBASE, onto, diagnostics, now)
-        self._reasons.append(f"open batch {batch['id']} needs an agent to resolve its pre-rebase onto the head")
+        if behind_next:
+            # The worker fetches `onto` from GitHub; the next batch's preparation published only the tip it
+            # was created for, and an adopted preparation's tip only under its submission ref.
+            self._retain(self.pre_rebased_ref(ahead["id"], onto), onto)
+        with self.store.transaction():  # the task and its seal together, as `_prepare_pre_rebased`'s
+            self._create_task(batch, TASK_PRE_REBASE, onto, diagnostics, now)
+            if not behind_next:
+                self._seal_for_handoff(batch, ahead, now)
+        target = f"next batch {ahead['id']}'s pre-rebased chain" if behind_next else "the head"
+        self._reasons.append(f"open batch {batch['id']} needs an agent to resolve its pre-rebase onto {target}")
+
+    def _seal_for_handoff(self, batch: dict[str, Any], head: dict[str, Any], now: float) -> None:
+        """Seal the next batch's membership when its pre-rebase onto the head's tip becomes a `pre_rebase`
+        task (`pre_rebase_handoff_enabled`, at least `prepare_min_members` members and a head tip the
+        batch may be prepared on, `_head_tip_preparable`, so the batch would be prepared as it stands
+        once the conflict is resolved). The preparation that follows seals it anyway (its
+        verification snapshot); sealing now sends the PRs approved while the conflict is resolved to
+        the following batch. Otherwise each of them extends the chain, and when that replay onto the
+        resolution conflicts the batch is replayed afresh and resolved a second time: 1809's task 2665
+        (18 minutes) redid 2664's resolution after 8 insertions."""
+        if (
+            batch["sealed"]
+            or not self.setting("pre_rebase_handoff_enabled")
+            or self._state("inference_hold")
+            or len(self._members(batch["id"])) < max(1, int(self.setting("prepare_min_members")))
+            or not self._head_tip_preparable(head)
+        ):
+            return
+        self.store.update("batches", {"id": batch["id"]}, sealed=1, sealed_at=now)
+        self._count("successors_sealed_for_handoff")
+        self.store.journal(
+            now,
+            "successor-sealed",
+            batch["id"],
+            version=batch["version"],
+            size=len(self._members(batch["id"])),
+            reason="handoff-pre-rebase",
+        )
+
+    def _pre_rebase_overlap(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """`(next, behind)`: the next batch and the batch behind it, when the batch behind is pre-rebased
+        onto the next batch's pre-rebased chain (`_pre_rebase_behind_next`), else None.
+
+        That holds while `pre_rebase_enabled` and `pre_rebase_overlap_enabled` are on, the next batch is
+        sealed (its membership, and so the chain the batch behind sits on, no longer grows) and its own
+        pre-rebase is usable and up to date: on `_pre_rebase_target`, covering its tip. That is when
+        the next batch's preparation of its pre-rebased chain runs, which takes the longest step of
+        each landing cycle, so the conflicts of the batch behind are resolved meanwhile rather than
+        once the next batch seals. Emergency and control-lane batches are never either batch."""
+        if not self.setting("pre_rebase_enabled") or not self.setting("pre_rebase_overlap_enabled"):
+            return None
+        staging = self._staging_batches()
+        if len(staging) < 2:
+            return None
+        ahead, batch = staging[0], staging[1]
+        if (
+            not ahead["sealed"]
+            or ahead["pre_rebase_state"] not in PRE_REBASE_USABLE
+            or not ahead["pre_rebase_tip"]
+            or ahead["pre_rebase_onto"] != self._pre_rebase_target()
+            or ahead["pre_rebase_source"] != ahead["tip"]
+        ):
+            return None
+        return ahead, batch
+
+    def _overlap_onto(self, batch: dict[str, Any]) -> str | None:
+        """The next batch's pre-rebased tip when `batch` is the batch behind it (`_pre_rebase_overlap`)."""
+        overlap = self._pre_rebase_overlap()
+        if overlap is None or overlap[1]["id"] != batch["id"]:
+            return None
+        return overlap[0]["pre_rebase_tip"]
+
+    def _pre_rebase_behind_next(self, now: float) -> None:
+        """Pre-rebase the batch behind the next batch onto the next batch's pre-rebased chain.
+
+        Without it, that batch's conflicts with the head and the next batch are resolved only once
+        the next batch seals, after its preparation: a `pre_rebase` task of 10 to 45 minutes on the
+        critical path of every landing cycle, and when it outlasts the head's staging run no
+        preparation starts and the batch is staged unprepared (decision 294). Started while the next
+        batch is prepared, the resolution is ready when it seals, so its preparation can start at once.
+
+        Conflict resolution only, as for the next batch (decision 153, S1): the task runs no build,
+        so nothing acts on another batch's failures. When the next batch's chain changes (its
+        preparation is adopted with edits) the result is carried onto the new tip by replay, like a
+        pre-rebase onto a head whose tip moved; once the next batch is the head, `_pre_rebase_next`
+        carries it onto the head's tip, which is the same commit when the head sealed from its
+        pre-rebase unchanged. A claimed task whose `onto` stopped being current is kept
+        (`_preserve_behind_next`) and its result carried the same way."""
+        overlap = self._pre_rebase_overlap()
+        if overlap is None:
+            return
+        ahead, batch = overlap
+        if not self._members(batch["id"]):
+            return
+        if self._preserved_tasks(batch):
+            self._note_reason(f"open batch {batch['id']} waits for claimed pre-rebase work")
+            return
+        if self._retained_tasks(batch):
+            return
+        rebase = self._open_rebase_task(batch)
+        if rebase is not None and not self._take_over_rebase(batch, rebase, now):
+            self._note_reason(f"open batch {batch['id']} waits for its rebase onto main")
+            return
+        onto = ahead["pre_rebase_tip"]
+        chain_ahead = dict(ahead, base=ahead["pre_rebase_onto"], tip=onto)
+        self._replay_pre_rebase(batch, onto, chain_ahead, now, behind_next=True)
+
+    @staticmethod
+    def _behind_next_of(task: dict[str, Any]) -> int | None:
+        """The batch ahead whose pre-rebased chain a `pre_rebase` task was made onto
+        (`_pre_rebase_behind_next`), or None for one made onto the head's tip."""
+        for diagnostic in loads(task["diagnostics"], []):
+            if isinstance(diagnostic, dict) and diagnostic.get("kind") == "conflict":
+                ahead = diagnostic.get("behind_next")
+                return int(ahead) if isinstance(ahead, int) else None
+        return None
+
+    def _retire_behind_next(self, now: float) -> None:
+        """Discard the pre-rebase of a batch made onto the next batch's pre-rebased chain
+        (`_pre_rebase_behind_next`) once that dependency no longer holds: the batch ahead left, lost or
+        redid its own pre-rebase (a head rebuild, failure or move discarded it), an emergency or
+        control-lane head went ahead, or `pre_rebase_overlap_enabled` was turned off. Its result,
+        its open `pre_rebase` tasks made behind the next batch (claimed or preserved ones included,
+        with their claims and preservation) and its record go, so nothing is carried from a chain
+        that was thrown away, and the batch is pre-rebased or prepared afresh by the ordinary rules.
+        While the overlap still holds (the chain ahead merely moved) nothing is discarded. Once the
+        batch ahead is the head and this batch the next one, `_pre_rebase_next` takes over: the
+        record is dropped and the pre-rebase kept, carried onto the head's tip as any other."""
+        overlap = self._pre_rebase_overlap()
+        head = self._head()
+        for row in self.store.query("SELECT key, value FROM settings WHERE key LIKE 'state:behind_next:%'"):
+            batch_id = int(row["key"].rsplit(":", 1)[1])
+            record = loads(row["value"], {}) or {}
+            ahead_id = record.get("ahead")
+            batch = self.store.row("batches", {"id": batch_id})
+            tasks = [
+                task
+                for task in self.store.rows(
+                    "tasks", {"batch_id": batch_id, "state": TASK_OPEN, "kind": TASK_PRE_REBASE}
+                )
+                if self._behind_next_of(task) is not None
+            ]
+            if batch is None or batch["state"] != BATCH_OPEN:
+                self._clear_state(f"behind_next:{batch_id}")
+                continue
+            if batch["pre_rebase_onto"] != record.get("onto") and not tasks:
+                self._clear_state(f"behind_next:{batch_id}")  # redone onto another target since
+                continue
+            if overlap is not None and overlap[0]["id"] == ahead_id and overlap[1]["id"] == batch_id:
+                continue  # still behind the next batch
+            if head is not None and head["id"] == ahead_id and (self._open_batch() or {}).get("id") == batch_id:
+                if tasks and self._handoff_supersedes(tasks, head, now):
+                    self._supersede_stale_handoff(batch, tasks, head, now)
+                    tasks = []
+                if not tasks:
+                    self._clear_state(f"behind_next:{batch_id}")
+                continue  # the batch ahead sealed: `_pre_rebase_next` carries it onto the head's tip
+            with self.store.transaction():
+                preserved = self._state("emergency_preserved") or {}
+                for task in tasks:
+                    self.store.update(
+                        "tasks",
+                        {"id": task["id"]},
+                        state=TASK_SUPERSEDED,
+                        resolved_at=now,
+                        resolution="behind-next-gone",
+                    )
+                    for claim in self._active_claims(batch_id, task_id=task["id"]):
+                        self._release_claim(claim, "superseded", now)
+                    preserved.pop(str(task["id"]), None)
+                self._set_state("emergency_preserved", preserved)
+                if batch["pre_rebase_onto"] == record.get("onto") or batch["pre_rebase_state"] == PRE_REBASE_CONFLICT:
+                    self._set_pre_rebase(batch, "", now)
+                self._clear_state(f"behind_next:{batch_id}")
+                self._count("pre_rebase_behind_next_discarded")
+                self.store.journal(
+                    now,
+                    "pre-rebase-discarded",
+                    batch_id,
+                    reason="behind-next-gone",
+                    behind_next=ahead_id,
+                    tasks_superseded=len(tasks),
+                )
+
+    def _handoff_supersedes(self, tasks: list[dict[str, Any]], head: dict[str, Any], now: float) -> bool:
+        """At the handoff (the batch ahead is now the head), whether the open `pre_rebase` tasks the batch
+        behind it had made onto the batch ahead's pre-rebased chain are superseded rather than waited
+        for: `pre_rebase_handoff_enabled` is on, every task is onto a tip that is no longer the head's
+        (the head's preparation changed it), and every live claim is younger than
+        `pre_rebase_takeover_seconds`, as `_take_over_rebase` judges a conflict phase barely started.
+        Only once the batch may be replayed onto the head's tip (`_pre_rebase_blocked`), and never for a
+        task onto one of the head's own recorded tips (a head round, `_preserve_across_head_round`).
+
+        Waiting gains nothing then: the result is onto a tip that will not land, and carrying it onto
+        the head's tip conflicted again in both measured cases (1805 waited 23 minutes for task 2645,
+        whose carry then conflicted on the same member; 1809's carry of 2663 likewise), so a fresh
+        replay onto the head's tip, and its own task when it conflicts, starts the resolution that
+        counts at once. An older claim runs to the end and is carried as before."""
+        if not self.setting("pre_rebase_handoff_enabled") or self._pre_rebase_blocked(head) is not None:
+            return False  # nothing could replace the work yet (the head is not dispatched, say)
+        limit = int(self.setting("pre_rebase_takeover_seconds"))
+        now = max(now, self.clock())  # the claim's age when it is taken, not at the start of the pass
+        for task in tasks:
+            if task["onto"] == head["tip"] or self.store.row(
+                "batch_tips", {"batch_id": head["id"], "tip": task["onto"]}
+            ):
+                # Current, or onto an earlier tip of the head itself: a head round moved it, and
+                # `_preserve_across_head_round`'s rule applies, not the handoff's.
+                return False
+            claims = self._active_claims(task["batch_id"], task_id=task["id"])
+            if claims and now - min(claim["created_at"] for claim in claims) >= limit:
+                return False
+        return True
+
+    def _supersede_stale_handoff(
+        self, batch: dict[str, Any], tasks: list[dict[str, Any]], head: dict[str, Any], now: float
+    ) -> None:
+        """Supersede `tasks` (`_handoff_supersedes`), releasing their claims and preservation; the batch's
+        pre-rebase record is left for `_pre_rebase_next`, which replays the batch onto the head's tip."""
+        with self.store.transaction():
+            preserved = self._state("emergency_preserved") or {}
+            for task in tasks:
+                claims = self._active_claims(batch["id"], task_id=task["id"])
+                self.store.update(
+                    "tasks", {"id": task["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution="handoff-onto-moved"
+                )
+                for claim in claims:
+                    self._release_claim(claim, "superseded", now)
+                preserved.pop(str(task["id"]), None)
+                self.store.journal(
+                    now,
+                    "pre-rebase-superseded",
+                    batch["id"],
+                    task_id=task["id"],
+                    onto=task["onto"],
+                    head_tip=head["tip"],
+                    reason="handoff-onto-moved",
+                    claimed=bool(claims),
+                    claim_age_seconds=round(now - min(c["created_at"] for c in claims)) if claims else None,
+                )
+            self._set_state("emergency_preserved", preserved)
+            self._count("pre_rebase_handoff_superseded", len(tasks))
+
+    def _preserve_behind_next(self, task: dict[str, Any], batch: dict[str, Any], now: float) -> bool:
+        """Keep a claimed `pre_rebase` task made onto the pre-rebased chain of the batch ahead
+        (`_pre_rebase_behind_next`) when that chain moves (the batch ahead's preparation is adopted
+        with edits, or it seals as a replay), as `_preserve_across_head_round` keeps one across a head
+        round: its owner may still submit onto that tip, and the next pass carries the adopted result
+        onto the new target by replay. The batch ahead must still be live (open or the head) and the
+        task's chain a prefix of the batch's. True when preserved."""
+        ahead_id = self._behind_next_of(task)
+        if (
+            ahead_id is None
+            or not self._active_claims(batch["id"], task_id=task["id"])
+            or not chain.is_ancestor(self.clone, task["tip"], batch["tip"])
+        ):
+            return False
+        overlap = self._pre_rebase_overlap()
+        if overlap is None or overlap[0]["id"] != ahead_id or overlap[1]["id"] != batch["id"]:
+            return False  # the dependency went away: `_retire_behind_next` discards the work
+        preserved = self._state("emergency_preserved") or {}
+        preserved[str(task["id"])] = task["onto"]
+        self._set_state("emergency_preserved", preserved)
+        self.store.journal(
+            now, "pre-rebase-preserved", batch["id"], task_id=task["id"], onto=task["onto"], behind_next=ahead_id
+        )
+        return True
+
+    def _take_over_rebase(self, batch: dict[str, Any], task: dict[str, Any], now: float) -> bool:
+        """R3 (decision 153): supersede the next batch's open `rebase_conflict` task onto `main` so its
+        pre-rebase onto the head's tip can start; True when it was superseded. An unclaimed task always
+        is (resolution `pre-rebase-first`); a claimed one only while its oldest live claim is younger
+        than `pre_rebase_takeover_seconds`, and the claim is released. Its conflict phase has barely
+        started, and its resolutions rarely carry to the new target (465's 1410 reused none of 1401's
+        212). An older claim runs to the end: the batch is then on `main`, and its pre-rebase carries
+        only the head's own conflicts."""
+        claims = self._active_claims(batch["id"], task_id=task["id"])
+        age = now - min(claim["created_at"] for claim in claims) if claims else None
+        if age is not None and age >= int(self.setting("pre_rebase_takeover_seconds")):
+            return False
+        with self.store.transaction():
+            self.store.update(
+                "tasks", {"id": task["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution="pre-rebase-first"
+            )
+            for claim in claims:
+                self._release_claim(claim, "superseded", now)
+            self._count("rebases_taken_over")
+            self.store.journal(
+                now,
+                "rebase-taken-over",
+                batch["id"],
+                task_id=task["id"],
+                onto=task["onto"],
+                claimed=bool(claims),
+                claim_age_seconds=round(age) if age is not None else None,
+            )
+        return True
 
     def _carry_pre_rebase(
         self, batch: dict[str, Any], onto: str, replay: Callable[[str, str, str], chain.ChainResult]
@@ -6979,7 +9358,8 @@ class Controller:
 
     def _pre_rebased_prepare_current(self, task: dict[str, Any], batch: dict[str, Any]) -> bool:
         """A `prepare` task of the pre-rebased chain still describes its batch: open, the batch open
-        with a usable pre-rebase on the task's `onto`, which is still the head's tip, and the task's
+        with a usable pre-rebase on the task's `onto`, which is still the head's tip and still
+        known-good (`_head_tip_verified`: a head that fails CI takes the task back), and the task's
         chain a prefix of that pre-rebase (insertion extends it by replay, which keeps the prefix)."""
         return (
             task["state"] == TASK_OPEN
@@ -6987,14 +9367,20 @@ class Controller:
             and batch["pre_rebase_state"] in PRE_REBASE_USABLE
             and bool(batch["pre_rebase_tip"])
             and batch["pre_rebase_onto"] == task["onto"]
-            and task["onto"] in (self._pre_rebase_target(), self._preserved_onto(task))
+            and not self._tip_failed(task["onto"])
+            and not self._lane_dependency_broken(task["onto"])
+            and (
+                task["onto"] == self._preserved_onto(task)
+                or (task["onto"] == self._pre_rebase_target() and self._pre_rebase_target_verified())
+            )
             and chain.is_ancestor(self.clone, task["tip"], batch["pre_rebase_tip"])
         )
 
     def _supersede_stale_pre_rebased_prepare(self, now: float) -> None:
         """Supersede (releasing its claims) a preparation of a pre-rebased chain that no longer
         describes its open batch: the head's tip changed (a repair round, a rebase of the head), or the
-        pre-rebase was redone, discarded or hit a conflict. A sealed batch's is superseded by `_seal`."""
+        pre-rebase was redone, discarded or hit a conflict. Once the batch becomes the head, `_make_head`
+        supersedes its preparation instead."""
         for task in self.store.rows("tasks", {"state": TASK_OPEN, "kind": TASK_PREPARE}):
             if not self._pre_rebased_prepare(task):
                 continue
@@ -7002,7 +9388,8 @@ class Controller:
             if batch is None or batch["state"] != BATCH_OPEN or self._pre_rebased_prepare_current(task, batch):
                 continue
             moved = task["onto"] != self._pre_rebase_target()
-            resolution = "head-moved" if moved else "pre-rebase-changed"
+            unverified = self._tip_failed(task["onto"]) or (not moved and not self._pre_rebase_target_verified())
+            resolution = "head-unverified" if unverified else "head-moved" if moved else "pre-rebase-changed"
             with self.store.transaction():
                 self.store.update(
                     "tasks", {"id": task["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution=resolution
@@ -7018,10 +9405,10 @@ class Controller:
 
         The chain must be a usable pre-rebase that is up to date (on the head's tip, covering the
         batch's tip) and not yet prepared, on a head `_pre_rebase_blocked` allows (its tip moves only
-        after a failed CI round), for a batch that own-base preparation applies to and that is prepared
-        at its current version (`_pre_rebase_waits_for_prepare`: a later own-base preparation would
-        rewrite the chain under it). No other background task of the batch may be open, and a
-        preparation of the same chain that was adopted, released clean or failed is not repeated."""
+        after a failed CI round), for a batch with no open own-base preparation
+        (`_pre_rebase_waits_for_prepare`: that preparation would rewrite the chain under it). No other
+        background task of the batch may be open, and a preparation of the same chain that was
+        adopted, released clean or failed is not repeated."""
         if not self.setting("prepare_pre_rebased") or not self.setting("prepare_open_batches"):
             return "prepare_pre_rebased is off"
         if self._preserved_tasks(batch):
@@ -7032,9 +9419,24 @@ class Controller:
             return "below prepare_min_members"
         if batch["pre_rebase_state"] not in PRE_REBASE_USABLE or not batch["pre_rebase_tip"]:
             return "no usable pre-rebase"
-        blocked = self._pre_rebase_blocked(self._head())
+        head = self._head()
+        blocked = self._pre_rebase_blocked(head)
         if blocked is not None:
             return blocked
+        if not self._head_tip_preparable(head):
+            assert head is not None
+            return f"head {head['id']}'s tip {head['tip'][:12]} has not passed its own verification"
+        assert head is not None
+        if self._head_landing(head):
+            # The head is about to land: a preparation started now would be preserved across the landing
+            # and the seal would wait for it with staging idle (510's 1555 after 509, 24 Nov).
+            return f"head {head['id']} passed CI and is landing"
+        lane = self._lane_waits_behind()
+        if lane is not None:
+            # Decision 330 B: the lane batch has yielded once and goes next, so a preparation on the
+            # head's tip (also an emergency head's) would be carried onto the lane and verified again.
+            # It starts on the lane head's tip instead (decision 299 C).
+            return f"control-file lane batch {lane['id']} goes after head {head['id']}"
         if batch["pre_rebase_onto"] != self._pre_rebase_target() or batch["pre_rebase_source"] != batch["tip"]:
             return "the pre-rebase is not up to date"
         if batch["pre_rebase_prepared"] == batch["pre_rebase_tip"]:
@@ -7061,13 +9463,39 @@ class Controller:
     def _prepare_pre_rebased(self, now: float) -> None:
         """Create a `prepare` task for the oldest open batch's pre-rebased chain on the head's tip.
 
-        The worker builds that chain warm from the outputs published for the head's tip, repairs what
-        fails in place, runs the audits, submits, and publishes the outputs of the tip it submitted;
-        `_adopt_prepared_pre_rebase` records the result as the batch's pre-rebase, prepared on that
-        tip. A head that lands as that tip seals with the chain unchanged, so its CI round fetches the
-        published outputs for its exact tip. The task is a background task like any other (one claim
-        per batch, `repair_concurrency - 1` in total), superseded when the head's tip changes, and
-        sealing never waits for it."""
+        Nothing is created until `_pre_rebased_prepare_blocked` allows it. `_pre_rebase` must first
+        have replayed the batch onto the head's current tip, covering the batch's tip, and that replay
+        waits for the head to be based on `main` and dispatched to CI (or verified with only the send
+        outstanding, `_verified_awaiting_dispatch`), with no open task or claim of its own (a
+        speculative check of the head excepted, `_pre_rebase_blocked`). A worker must also have
+        verified exactly the head's tip clean (`_head_tip_verified`: the head's own task, or the
+        preparation it sealed from; a CI pass alone does not count), and the head's current CI attempt
+        must not have passed (`_head_landing`). So the batch is prepared while the head waits for its CI
+        verdict, never earlier, and the head lands without waiting for it. Other conditions there keep
+        it from competing with the batch's other background work or repeating a settled preparation.
+        Creating the task seals the batch's membership.
+
+        The worker builds the chain warm, using the outputs published for the head's tip when there
+        are any, repairs what fails in place, runs the audits, and either submits the repaired tip,
+        which `_adopt_prepared_pre_rebase` records as the batch's pre-rebase prepared on the head's
+        tip, or releases the chain clean and unchanged (`_settle_pre_rebased_release` marks it
+        prepared). It publishes the outputs of the tip it verified. When the head lands as exactly the
+        tip the chain was prepared on and the chain still covers the batch's tip, the batch seals as
+        that tip without a replay (`_seal_from_pre_rebase`), so its CI round can reuse those outputs
+        (or adopt the run `_early_staging` sent); otherwise the chain is carried onto `main` by replay.
+
+        The task is background work (`_choose_task`): one claim per batch and at most
+        `repair_concurrency - 1` claims on open batches. It starts while fewer than
+        `background_start_limit` claims are live, or else takes the slot of a later batch's newest
+        own-base preparation, and it ranks with `pre_rebase` ahead of those preparations. It is
+        superseded when it stops describing the batch (`_pre_rebased_prepare_current`): the head's tip
+        moves or is no longer known-good, CI fails that tip on the source, or the pre-rebase is
+        redone, discarded or hits a conflict so that it no longer extends the task's chain. Sealing
+        does wait for it once it is claimed: a preparation still claimed when the head lands is
+        preserved (`_preserve_successor_tasks`), and the batch stays open while that claim is live
+        (`_seal_blocked`), until the owner submits or releases or the claim expires. An unclaimed one
+        is not newly claimed while the head's current CI attempt has passed (`_claimable_tasks`), and
+        `_make_head` supersedes it when the batch becomes the head."""
         self._supersede_stale_pre_rebased_prepare(now)
         if self._state("inference_hold"):
             return
@@ -7080,13 +9508,46 @@ class Controller:
         self._retain(self.pre_rebased_ref(batch["id"], tip), tip)
         head = self._head()
         diagnostics = [self._cross_batch(head, batch)] if head is not None else []
-        self._create_task(
-            batch, TASK_PREPARE, batch["pre_rebase_onto"], diagnostics, now, pre_rebased=(tip, batch["tip"])
-        )
+        lane = self._unchecked_lane_onto(batch["pre_rebase_onto"])
+        with self.store.transaction():
+            task_id = self._create_task(
+                batch, TASK_PREPARE, batch["pre_rebase_onto"], diagnostics, now, pre_rebased=(tip, batch["tip"])
+            )
+            if lane is not None:
+                # Decision 299 C: visible in the journal, counters and status, since it is the one
+                # preparation decision 174 would not have started; recorded so the work is dropped if
+                # the lane batch then does not land as that tip (`_lane_dependency_broken`).
+                self._set_state(
+                    "unchecked_lane_tips",
+                    {**(self._state("unchecked_lane_tips") or {}), batch["pre_rebase_onto"]: lane},
+                )
+                self._count("prepares_on_unchecked_lane_tip")
+                self.store.journal(
+                    now,
+                    "prepare-on-unchecked-lane-tip",
+                    batch["id"],
+                    task_id=task_id,
+                    lane_head=lane,
+                    onto=batch["pre_rebase_onto"],
+                )
+            if not batch["sealed"]:
+                # Decision 174, step 3: the verification is a frozen snapshot of the batch. Sealing its
+                # membership now lets the run finish on exactly what the next head will be, and sends
+                # later arrivals to the following batch, so no member joins after the snapshot.
+                self.store.update("batches", {"id": batch["id"]}, sealed=1, sealed_at=now)
+                self._count("successors_sealed_for_verification")
+                self.store.journal(
+                    now,
+                    "successor-sealed",
+                    batch["id"],
+                    version=batch["version"],
+                    size=len(self._members(batch["id"])),
+                    reason="verification-snapshot",
+                )
         self._note_reason(f"open batch {batch['id']} waits for a worker to prepare its pre-rebased chain")
 
     def _settle_pre_rebased_release(
-        self, task: dict[str, Any], batch: dict[str, Any] | None, reason: str, now: float
+        self, task: dict[str, Any], batch: dict[str, Any] | None, reason: str, now: float, notes: Any = None
     ) -> None:
         """A released preparation of a pre-rebased chain: `prepared_clean` records the chain as
         prepared (when it is still the batch's pre-rebase), a failure settles the task for that chain."""
@@ -7097,10 +9558,27 @@ class Controller:
                 and batch["pre_rebase_tip"] == task["tip"]
                 and self._pre_rebased_prepare_current(task, batch)
             ):
-                self.store.update("batches", {"id": batch["id"]}, pre_rebase_prepared=task["tip"])
+                # Built with no error and no audit or lint finding: the worker's verification passed on
+                # exactly this tip, which `_seal_from_pre_rebase` carries to the head it seals.
+                self.store.update(
+                    "batches",
+                    {"id": batch["id"]},
+                    pre_rebase_prepared=task["tip"],
+                    pre_rebase_verified=task["tip"],
+                    pre_rebase_attestation=self._notes_attestation(notes, task["tip"]),
+                )
+                self._record_provenance(notes, task["tip"], batch["id"], now)
             self._count("pre_rebased_prepares_clean")
             self.store.journal(
-                now, "prepared", task["batch_id"], task_id=task["id"], tip=task["tip"], clean=True, pre_rebased=True
+                now,
+                "prepared",
+                task["batch_id"],
+                task_id=task["id"],
+                tip=task["tip"],
+                onto=task["onto"],
+                clean=True,
+                pre_rebased=True,
+                **({"unchecked_lane_tip": lane} if (lane := self._unchecked_lane_onto(task["onto"])) else {}),
             )
         elif reason in PREPARE_FAILED_REASONS:
             self.store.update("tasks", {"id": task["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution="failed")
@@ -7147,7 +9625,10 @@ class Controller:
                 source=task["pre_rebase_source"],
                 edits=edits,
                 prepared=True,
+                verified=self._locally_verified(worker_notes, tip_sha),
+                attestation=self._notes_attestation(worker_notes, tip_sha),
             )
+            self._record_provenance(worker_notes, tip_sha, batch["id"], now)
             self.store.update(
                 "tasks",
                 {"id": task["id"]},
@@ -7177,6 +9658,7 @@ class Controller:
                 onto=task["onto"],
                 tip=tip_sha,
                 provenance=provenance,
+                **({"unchecked_lane_tip": lane} if (lane := self._unchecked_lane_onto(task["onto"])) else {}),
             )
         self.report_inference(claim["worker"], True)
         self._wake.set()
@@ -7217,6 +9699,38 @@ class Controller:
             ),
         }
 
+    def _pre_rebase_unused(
+        self,
+        head: dict[str, Any],
+        canonical: str,
+        reason: str,
+        now: float,
+        conflict: chain.CommitRecord | None = None,
+    ) -> None:
+        """Journal why the head's usable pre-rebase was not used at its seal (`pre-rebase-unused`), so
+        the head-time replay of its own chain that follows is explained: `carry-conflict` (the
+        pre-rebase does not replay onto `main`), `extension-conflict` (members inserted after its task
+        do not replay onto it), `source-not-in-chain` or `members-mismatch`. Written once per head
+        version, `main` and reason: a later pass that declines again for the same reason adds nothing."""
+        detail: dict[str, Any] = {
+            "reason": reason,
+            "version": head["version"],
+            "onto": canonical,
+            "pre_rebase_onto": head["pre_rebase_onto"],
+            "pre_rebase_tip": head["pre_rebase_tip"],
+            "pre_rebase_source": head["pre_rebase_source"],
+            "tip": head["tip"],
+            "source_pr": conflict.source_pr if conflict else None,
+            "paths": list(conflict.conflict_paths) if conflict else [],
+        }
+        key = (head["version"], canonical, reason)
+        with self.store.transaction():
+            for entry in self.store.journal_entries("pre-rebase-unused", head["id"]):
+                if (entry["detail"].get("version"), entry["detail"].get("onto"), entry["detail"].get("reason")) == key:
+                    return
+            self._count("pre_rebases_unused")
+            self.store.journal(now, "pre-rebase-unused", head["id"], **detail)
+
     def _seal_from_pre_rebase(self, head: dict[str, Any], canonical: str, now: float) -> bool:
         """Base a newly sealed head on `canonical` from its pre-rebase, without replaying it again.
 
@@ -7225,15 +9739,27 @@ class Controller:
         members inserted after the pre-rebase are replayed onto it first. The members take their
         commits from the pre-rebased chain, and those an agent edited in a `pre_rebase` task are
         recorded as edited with its explanation. False (nothing changed) when there is no such
-        pre-rebase, a carry or an extension conflicts, or the chain's members do not match.
+        pre-rebase, a carry or an extension conflicts, or the chain's members do not match. A usable
+        pre-rebase left unused is journaled (`pre-rebase-unused`, `_pre_rebase_unused`).
         """
         onto = head["pre_rebase_onto"]
         if head["pre_rebase_state"] not in PRE_REBASE_USABLE or not onto:
             return False
+        if (self._tip_failed(onto) or self._lane_dependency_broken(onto)) and (
+            head["pre_rebase_prepared"] or head["pre_rebase_verified"] or self._pre_rebase_verification_work(head)
+        ):
+            # Verification work made on a tip CI failed, or on an unchecked lane tip that did not land:
+            # never adopted, even when the cleanup (`_discard_unverified_pre_rebase`) has not run yet. A
+            # conflicts-only pre-rebase is carried as before.
+            self._pre_rebase_unused(head, canonical, "parent-not-good", now)
+            return False
         tip = head["pre_rebase_tip"]
         source = head["pre_rebase_source"]
         if not tip or not source or not chain.is_ancestor(self.clone, source, head["tip"]):
+            self._pre_rebase_unused(head, canonical, "source-not-in-chain", now)
             return False
+        # The head seals as exactly the tip its preparation verified only when nothing is replayed.
+        verified = bool(tip) and head["pre_rebase_verified"] == tip and onto == canonical and source == head["tip"]
         if onto != canonical:
             # A batch landed after the pre-rebase was made (a lane or emergency head went ahead of
             # this one while its pre-rebase work was claimed), or the head landed at a later tip than
@@ -7249,6 +9775,7 @@ class Controller:
             finally:
                 chain.delete_chain_ref(self.clone, chain_id)
             if moved.status != chain.CLEAN:
+                self._pre_rebase_unused(head, canonical, "carry-conflict", now, moved.conflict)
                 return False
             tip = moved.tip
         landed_on_base: list[dict[str, str]] = []
@@ -7262,15 +9789,18 @@ class Controller:
             finally:
                 chain.delete_chain_ref(self.clone, chain_id)
             if extended.status != chain.CLEAN:
+                self._pre_rebase_unused(head, canonical, "extension-conflict", now, extended.conflict)
                 return False
             tip, landed_on_base = extended.tip, extended.landed_on_base
         try:
             commits = chain.chain_commits(self.clone, canonical, tip)
-        except chain.ChainError:
+        except chain.ChainError as error:
+            self.store.journal(now, "pre-rebase-error", head["id"], onto=canonical, error=str(error))
             return False
         by_pr = {commit.source_pr: commit for commit in commits}
         members = self._members(head["id"])
         if len(commits) != len(members) or set(by_pr) != {m["source_pr"] for m in members}:
+            self._pre_rebase_unused(head, canonical, "members-mismatch", now)
             return False
         edits = loads(head["pre_rebase_edits"], {})
         version = head["version"] + 1
@@ -7297,18 +9827,54 @@ class Controller:
                         task_id=edit.get("task_id"),
                         commit=sha,
                     )
+                # Removed under the module-time limit: withdrawn now, as `_adopt` withdraws it (with the
+                # setting off, it is anticipated or rejected at landing like any emptied member).
+                limit = (
+                    bool(edit)
+                    and self._module_limit(edit.get("explanation", ""))
+                    and bool(self.setting("withdraw_emptied_at_adoption"))
+                )
                 if (
                     edit
                     and member["no_repair"]
                     and not member["withdrawn"]
                     and self._commit_empty(sha)
                     and not chain.landed_commit(landed, member["source_pr"])
+                    and not limit
                 ):
                     self._anticipate(head, dict(member, **values), edit.get("explanation", ""), now)
+                elif (
+                    limit
+                    and not member["withdrawn"]
+                    and self._commit_empty(sha)
+                    and not chain.landed_commit(landed, member["source_pr"])
+                ):
+                    # A prepare of the pre-rebased chain removed it under the module-time limit: withdraw it
+                    # now, as `_adopt` withdraws a member a repair emptied, rather than reject it at landing.
+                    emptied = dict(member, **values)
+                    task_row = self.store.row("tasks", {"id": edit["task_id"]}) if edit.get("task_id") else None
+                    self._withdraw_member(
+                        head,
+                        emptied,
+                        reason=EMPTY_COMMIT,
+                        comment=self._emptied_comment(head, emptied, task_row, edit.get("explanation", "").strip()),
+                        journal_kind="member-withdrawn-empty",
+                        now=now,
+                        task_id=edit.get("task_id"),
+                    )
+                    self._count("prs_withdrawn_empty")
             self.store.update(
-                "batches", {"id": head["id"]}, version=version, base=canonical, tip=tip, expected_parent=None
+                "batches",
+                {"id": head["id"]},
+                version=version,
+                base=canonical,
+                tip=tip,
+                expected_parent=None,
+                verified_tip=tip if verified else None,
+                attestation=head["pre_rebase_attestation"] if verified else None,
             )
             self._record_tip(head["id"], version, tip, now)
+            early = self._adopt_early_attempt(head, version, tip, canonical, now) if verified else None
             self._set_pre_rebase(head, "", now)
             for stale in self.store.rows("tasks", {"batch_id": head["id"], "state": TASK_OPEN}):
                 self.store.update(
@@ -7326,8 +9892,321 @@ class Controller:
                 tip=tip,
                 landed_on_base=landed_on_base,
                 pre_rebased=True,
+                verified=verified,
+                early_attempt=early,
             )
         return True
+
+    # --- early staging (decisions 199 B and 200) ---------------------------------------------------
+
+    def _early_attempts(self, *, batch_id: int | None = None) -> list[dict[str, Any]]:
+        """Unadopted early attempts, oldest first: every batch's, or `batch_id`'s."""
+        sql = "SELECT * FROM ci_attempts WHERE early=?"
+        params: tuple[Any, ...] = (EARLY_PENDING,)
+        if batch_id is not None:
+            sql += " AND batch_id=?"
+            params += (batch_id,)
+        return self.store.query(sql + " ORDER BY id", params)
+
+    @staticmethod
+    def _early_view(batch: dict[str, Any], attempt: dict[str, Any]) -> dict[str, Any]:
+        """The batch as its early attempt sees it: the prepared tip on the head's tip. The CI code
+        reads a head's id, version, tip and base; an early run is observed and sent through it."""
+        return dict(batch, tip=attempt["head_sha"], base=attempt["base_sha"], version=attempt["batch_version"])
+
+    def _early_dispatch_kind(self, batch: dict[str, Any]) -> str:
+        """The trusted workflow an early attempt of `batch` is sent as."""
+        return self._dispatch_kind(
+            batch, batch["pre_rebase_tip"], batch["pre_rebase_onto"], batch["pre_rebase_attestation"]
+        )
+
+    def _dispatch_kind(self, batch: dict[str, Any], tip: str, base: str, stored: str | None) -> str:
+        """`attested` (decision 200) when `attested_landing_enabled` is on, the batch is GitHub-only, the
+        worker's stored attestation of exactly `tip` counts (`_attestation_problem`), and no attested run
+        of this tip and base has already failed; `staging` otherwise, which is also the fallback."""
+        if not self.setting("attested_landing_enabled") or self._candidate_coordinator(batch_id=batch["id"]):
+            return DISPATCH_STAGING
+        if self._attestation_problem(stored, tip, batch["id"]) is not None:
+            return DISPATCH_STAGING
+        if not self._policy_unchanged(base):
+            # The base (the head's tip, for an early run) changes `tauceti.toml` or `scripts/`: once it lands
+            # the attestation, judged against `main` before it, no longer counts.
+            return DISPATCH_STAGING
+        if self._state(self._fallback_key(tip, base)):
+            return DISPATCH_STAGING
+        failed = self.store.query(
+            "SELECT id FROM ci_attempts WHERE head_sha=? AND base_sha=? AND dispatch_kind=? AND outcome IN (?, ?) LIMIT 1",
+            (tip, base, DISPATCH_ATTESTED, OUTCOME_INFRASTRUCTURE, OUTCOME_SOURCE_FAILURE),
+        )
+        return DISPATCH_STAGING if failed else DISPATCH_ATTESTED
+
+    @staticmethod
+    def _fallback_key(tip: str, base: str) -> str:
+        """Controller state naming a tip and base whose attested landing did not pass: staged in full from then on,
+        whatever later happens to that attempt's outcome (an operator's retry supersedes it)."""
+        return f"attested_fallback:{tip}:{base}"
+
+    def _policy_unchanged(self, commit: str) -> bool:
+        """`commit` has `main`'s `tauceti.toml` and `scripts/` (`ATTESTED_POLICY_PATHS`)."""
+        if self._canonical is None:
+            return False
+        if commit == self._canonical:
+            return True
+        for path in ATTESTED_POLICY_PATHS:
+            ours = chain._git(self.clone, "rev-parse", f"{self._canonical}:{path}")
+            theirs = chain._git(self.clone, "rev-parse", f"{commit}:{path}")
+            if ours.returncode != 0 or theirs.returncode != 0 or ours.stdout != theirs.stdout:
+                return False
+        return True
+
+    def _attested_still_counts(self, batch: dict[str, Any], attempt: dict[str, Any]) -> bool:
+        """An attested attempt may be adopted or promoted only while the attestation of its tip still counts
+        against `main` now (a landing in between can change the policy it was judged by)."""
+        if attempt.get("dispatch_kind") != DISPATCH_ATTESTED:
+            return True
+        stored = batch["pre_rebase_attestation"] if attempt.get("early") == EARLY_PENDING else batch["attestation"]
+        return self._attestation_problem(stored, attempt["head_sha"], batch["id"]) is None
+
+    def _early_staging(self, now: float) -> None:
+        """Send the trusted run of the next batch's prepared tip while the head is still staging.
+
+        When the oldest open batch's preparation on the head's tip has been adopted with a passing
+        local verification of exactly the chain the batch seals as (174 step 3 froze its members),
+        the run is dispatched for that tip, based on the head's tip, as an `early` attempt of the
+        batch at its current version. Pending early attempts are observed here, and cancelled once
+        they stop describing what the batch will seal as (`_early_invalid`). When the head lands as
+        that base, the batch seals as exactly that tip and adopts the attempt
+        (`_adopt_early_attempt`): a pass is promoted at once and a source failure goes straight to
+        the head's repair. Off (`early_staging_enabled`) nothing is sent and live runs are cancelled.
+        """
+        for attempt in self._early_attempts():
+            if attempt["outcome"] != OUTCOME_PENDING or attempt["cancelled_at"] is not None:
+                continue
+            batch = self.store.row("batches", {"id": attempt["batch_id"]})
+            reason = self._early_invalid(batch, attempt)
+            if reason is not None:
+                self._cancel_early(attempt, reason, now)
+                continue
+            assert batch is not None
+            self._advance_attempt(self._early_view(batch, attempt), attempt, now)
+            current = self.store.row("ci_attempts", {"id": attempt["id"]}) or attempt
+            if current["outcome"] != OUTCOME_PENDING:
+                with self.store.transaction():
+                    self.store.journal(
+                        now,
+                        "early-staging-verdict",
+                        batch["id"],
+                        attempt_id=attempt["id"],
+                        outcome=current["outcome"],
+                        tip=attempt["head_sha"],
+                        onto=attempt["base_sha"],
+                    )
+        if not self.setting("early_staging_enabled") or self._state("inference_hold"):
+            return
+        batch = self._open_batch()
+        if batch is None:
+            return
+        head = self._head()
+        if self._early_staging_blocked(batch, head) is not None:
+            return
+        assert head is not None
+        self._dispatch_early(batch, head, now)
+
+    def _early_staging_blocked(self, batch: dict[str, Any], head: dict[str, Any] | None) -> str | None:
+        """Why the open batch's prepared tip is not sent early now; None when it is."""
+        if not self.setting("publication_enabled"):
+            return "publication disabled"
+        if not batch["sealed"] or batch["urgent"] == URGENT_EMERGENCY or batch["lane"] == LANE_CONTROL:
+            return "not a sealed ordinary batch"
+        if self._candidate_coordinator(batch_id=batch["id"]) is not None or self._mixed_inert_batch(batch):
+            return "source-candidate CI"
+        if any(isinstance(m["number"], SourceNumber) for m in self._members(batch["id"])):
+            return "native members"
+        if head is None:
+            return "no head: the batch is staged when it seals"
+        if head["urgent"] == URGENT_EMERGENCY or head["lane"] == LANE_CONTROL:
+            # A lane head changes the trusted tooling a run sent before it lands would use; an
+            # emergency head is out of order.
+            return f"head {head['id']} is not an ordinary batch"
+        if head["base"] != self._canonical or not self._head_tip_verified(head):
+            return f"head {head['id']}'s tip is not known-good on {self.canonical_branch}"
+        attempt = self._current_attempt(head)
+        if (
+            attempt is None
+            or attempt["head_sha"] != head["tip"]
+            or attempt["dispatch_state"] in {"prepared", "rejected"}
+            or attempt["outcome"] not in (OUTCOME_PENDING, OUTCOME_PASS)
+        ):
+            return f"head {head['id']} is not staging its tip"
+        tip, onto = batch["pre_rebase_tip"], batch["pre_rebase_onto"]
+        if (
+            batch["pre_rebase_state"] not in PRE_REBASE_USABLE
+            or not tip
+            or onto != head["tip"]
+            or batch["pre_rebase_source"] != batch["tip"]
+            or batch["pre_rebase_verified"] != tip
+        ):
+            return "no verified preparation of the whole batch on the head's tip"
+        if self.store.row("tasks", {"batch_id": batch["id"], "state": TASK_OPEN}) is not None:
+            return "the batch has an open task"
+        if self._active_claims(batch["id"]):
+            return "the batch is claimed"
+        failures = 0
+        for previous in self._early_attempts(batch_id=batch["id"]):
+            if (previous["head_sha"], previous["base_sha"]) != (tip, onto):
+                continue
+            if previous["outcome"] in (OUTCOME_PENDING, OUTCOME_PASS, OUTCOME_SOURCE_FAILURE):
+                return f"early attempt {previous['id']} already covers this tip"
+            if previous["outcome"] == OUTCOME_INFRASTRUCTURE:
+                # A proven non-send (`rejected`) cost no run: it backs off but uses no retry.
+                failures += previous["dispatch_state"] != "rejected"
+                due = (previous["last_observed_at"] or previous["dispatched_at"]) + int(
+                    self.setting("infrastructure_retry_backoff_seconds")
+                )
+                if self.clock() < due:
+                    return f"early attempt {previous['id']} failed on infrastructure; retry at {due:.0f}"
+        if failures > int(self.setting("early_staging_infrastructure_retries")):
+            return "early runs of this tip failed on infrastructure; it is staged as the head"
+        return None
+
+    def _early_invalid(self, batch: dict[str, Any] | None, attempt: dict[str, Any]) -> str | None:
+        """Why a pending early attempt no longer describes what its batch will seal as; None while it
+        does: the batch is open and sealed at the attempt's version with exactly this verified
+        pre-rebase, and the head is still staging the attempt's base (or has landed as it)."""
+        if not self.setting("early_staging_enabled"):
+            return "early staging turned off"
+        if batch is None or batch["state"] != BATCH_OPEN or not batch["sealed"]:
+            return "the batch is no longer the sealed next batch"
+        if batch["version"] != attempt["batch_version"]:
+            return "the batch changed"
+        tip, onto = attempt["head_sha"], attempt["base_sha"]
+        if (
+            batch["pre_rebase_tip"] != tip
+            or batch["pre_rebase_onto"] != onto
+            or batch["pre_rebase_verified"] != tip
+            or batch["pre_rebase_source"] != batch["tip"]
+        ):
+            return "the batch's prepared tip changed"
+        head = self._head()
+        if head is None:
+            return None if self._canonical == onto else f"{self.canonical_branch} moved past the base"
+        if head["tip"] != onto:
+            return f"head {head['id']}'s tip moved"
+        if head["base"] != self._canonical and self._canonical != onto:
+            return f"{self.canonical_branch} moved under head {head['id']}"
+        if self._tip_failed(onto):
+            return f"head {head['id']} failed CI on the source"
+        current = self._current_attempt(head)
+        if (
+            current is not None
+            and not attempt["run_started_at"]
+            and (current["outcome"] == OUTCOME_INFRASTRUCTURE or current["id"] > attempt["id"])
+        ):
+            # One staging slot: a queued early run would hold up the head's re-run. It is sent again
+            # behind it.
+            return f"head {head['id']} needs a re-run ahead of a queued early run"
+        return None
+
+    def _cancel_early(self, attempt: dict[str, Any], reason: str, now: float) -> None:
+        with self.store.transaction():
+            self._count("early_staging_cancelled")
+            self.store.journal(
+                now,
+                "early-staging-cancelled",
+                attempt["batch_id"],
+                attempt_id=attempt["id"],
+                tip=attempt["head_sha"],
+                onto=attempt["base_sha"],
+                reason=reason,
+            )
+        self._cancel_superseded_runs(attempt["batch_id"], now, reason=f"early run: {reason}", only=attempt["id"])
+        # Whatever GitHub's run is doing (a completed run still waiting for its statuses is not cancelled
+        # there), the attempt is settled here, so the feed stops reporting it and it is never adopted.
+        with self.store.transaction():
+            self.store.update(
+                "ci_attempts",
+                {"id": attempt["id"], "outcome": OUTCOME_PENDING},
+                outcome=OUTCOME_SUPERSEDED,
+                outcome_detail=f"ci-superseded: early run: {reason}",
+            )
+            self.store.update(
+                "ci_attempts",
+                {"id": attempt["id"], "cancelled_at": None},
+                cancelled_at=now,
+                cancel_reason=f"early run: {reason}",
+                cancel_result="settled-locally",
+            )
+
+    def _dispatch_early(self, batch: dict[str, Any], head: dict[str, Any], now: float) -> None:
+        tip, onto = batch["pre_rebase_tip"], batch["pre_rebase_onto"]
+        revs: list[str] = []
+        for sha in (onto, *self._previous_tips(head), head["base"], self._canonical):
+            if sha and sha != tip and sha not in revs:
+                revs.append(sha)
+        kind = self._early_dispatch_kind(batch)
+        self._retain(self.pre_rebased_ref(batch["id"], tip), tip)
+        with self.store.transaction():
+            attempt_id = self.store.insert(
+                "ci_attempts",
+                batch_id=batch["id"],
+                batch_version=batch["version"],
+                head_sha=tip,
+                base_sha=onto,
+                base_ref=self.canonical_branch,
+                dispatched_at=now,
+                last_progress_at=now,
+                repair_outputs_revs=dumps(revs),
+                request_id=secrets.token_hex(16),
+                dispatch_state="prepared",
+                early=EARLY_PENDING,
+                # Positive, as pr-build's train identity requires; also the version the batch seals at.
+                generation=batch["version"] + 1,
+                dispatch_kind=kind,
+            )
+            self._count("early_staging_dispatches")
+            self.store.journal(
+                now,
+                "early-staging-dispatched",
+                batch["id"],
+                attempt_id=attempt_id,
+                version=batch["version"],
+                tip=tip,
+                onto=onto,
+                head_id=head["id"],
+                dispatch_kind=kind,
+            )
+        attempt = self.store.row("ci_attempts", {"id": attempt_id})
+        assert attempt is not None
+        self._send_prepared(self._early_view(batch, attempt), attempt, now)
+
+    def _adopt_early_attempt(self, batch: dict[str, Any], version: int, tip: str, base: str, now: float) -> int | None:
+        """At the seal of `batch` as exactly the verified `tip` on `base` (`_seal_from_pre_rebase`, in its
+        transaction): make the early attempt for that tip and base the head's attempt at `version`.
+        Not one cancelled, being cancelled, superseded or failed on infrastructure. Returns its id."""
+        for attempt in reversed(self._early_attempts(batch_id=batch["id"])):
+            if (
+                (attempt["head_sha"], attempt["base_sha"]) != (tip, base)
+                or attempt["cancelled_at"] is not None
+                or self._cancelling(attempt)
+                or attempt["outcome"] not in (OUTCOME_PENDING, OUTCOME_PASS, OUTCOME_SOURCE_FAILURE)
+                or not self._attested_still_counts(batch, attempt)
+            ):
+                continue
+            self.store.update("ci_attempts", {"id": attempt["id"]}, batch_version=version, early=EARLY_ADOPTED)
+            if batch["first_dispatch_at"] is None and attempt["sent_at"] is not None:
+                self.store.update("batches", {"id": batch["id"]}, first_dispatch_at=attempt["sent_at"])
+            self._count("early_staging_adopted")
+            self.store.journal(
+                now,
+                "early-staging-adopted",
+                batch["id"],
+                attempt_id=attempt["id"],
+                version=version,
+                tip=tip,
+                outcome=attempt["outcome"],
+            )
+            return attempt["id"]
+        return None
 
     # --- CI ----------------------------------------------------------------------------------------
 
@@ -7343,14 +10222,417 @@ class Controller:
         else:
             self._observe_attempt(head, attempt, now)
 
+    # --- late runs (decision 304) -----------------------------------------------------------------
+
+    def _slow_dispatch_streak(self, now: float) -> int:
+        """How many of the queue's most recent dispatches in a row GitHub was slow to create a run for.
+
+        Read from the queue's own attempts sent in the last `SLOW_DISPATCH_WINDOW_SECONDS`, newest
+        first: a dispatch whose run appeared `dispatch_timeout_seconds` or more after it was sent, or
+        that closed with no run (`NO_RUN_DETAILS`), is late; the first one whose run appeared sooner
+        ends the streak. Dispatches still waiting for their run say nothing either way."""
+        base = int(self.setting("dispatch_timeout_seconds"))
+        rows = self.store.query(
+            "SELECT outcome, outcome_detail, run_created_at, COALESCE(sent_at, dispatched_at) AS sent "
+            "FROM ci_attempts WHERE dispatch_state IN ('accepted', 'sending', 'uncertain') "
+            "AND COALESCE(sent_at, dispatched_at) >= ? ORDER BY sent DESC, id DESC",
+            (now - SLOW_DISPATCH_WINDOW_SECONDS,),
+        )
+        streak = 0
+        for row in rows:
+            if row["run_created_at"] is not None:
+                if row["run_created_at"] - row["sent"] < base:
+                    break
+                streak += 1
+            elif row["outcome"] == OUTCOME_INFRASTRUCTURE and self._no_run_closure(row["outcome_detail"]):
+                streak += 1
+        return streak
+
+    @staticmethod
+    def _no_run_closure(detail: str | None) -> bool:
+        """The attempt closed because its dispatch produced no run in time (possibly set aside since)."""
+        detail = detail or ""
+        if detail.startswith(READOPTED_OVER):
+            detail = detail.split("; ", 1)[-1]
+        return detail.startswith(NO_RUN_DETAILS)
+
+    def _dispatch_timeout(self, now: float) -> int:
+        """How long a dispatch may go without a run before it closes as an infrastructure failure.
+
+        `dispatch_timeout_seconds`, doubled for each late dispatch in a row (`_slow_dispatch_streak`)
+        up to `dispatch_timeout_max_seconds`: on 3 Dec 2026 GitHub created runs 28 to 31 minutes
+        after accepting their dispatches, and each attempt closed after 10 minutes sent another build
+        of the same tip. One prompt run ends the streak, so the timeout returns to normal."""
+        base = int(self.setting("dispatch_timeout_seconds"))
+        cap = max(base, int(self.setting("dispatch_timeout_max_seconds")))
+        streak = self._slow_dispatch_streak(now)
+        return base if not streak else min(cap, base * 2 ** min(streak, 16))
+
+    def _reconcile_late_runs(self, head: dict[str, Any], now: float) -> bool:
+        """Keep one build of the head's tip when GitHub creates runs for closed attempts late.
+
+        At most once every `late_run_scan_seconds` while the head has closed attempts (an
+        infrastructure failure, or set aside as superseded) at its current version, tip and base that
+        were sent in the last `SLOW_DISPATCH_WINDOW_SECONDS` and not cancelled, their owned runs are
+        listed (`SourceCandidateCI.late_runs`). Of those runs and the current attempt's, the one
+        furthest along is kept: a verified pass that may count (`_late_pass_counts`), then a run in
+        progress that started earliest, then a queued one created earliest, then a dispatch with no
+        run yet. The current attempt wins ties. A better late run is adopted (`_adopt_late_run`),
+        and every other live owned run of those attempts is cancelled (`_cancel_late_runs`).
+
+        Only runs with the ledger's ownership proof for one of these attempts are ever adopted or
+        cancelled; a GitHub zombie run (docs/queue/github-zombie-runs.md) never is. While the current
+        attempt is a verified pass or source failure nothing is adopted, and live late runs of the
+        same tip are cancelled. With no current attempt to keep, live runs are left for
+        `_readopt_live_run`. Source-candidate CI only. Returns whether a late run was adopted."""
+        interval = int(self.setting("late_run_scan_seconds"))
+        if not interval or not self.setting("publication_enabled"):
+            return False
+        candidate_ci = self._candidate_coordinator(batch_id=head["id"])
+        if candidate_ci is None:
+            return False
+        key = (head["id"], head["version"])
+        last = self._late_run_scans.get(key)
+        if last is not None and now - last < interval:
+            return False
+        current = self._current_attempt(head)
+        incumbent = current if current is not None and current["outcome"] != OUTCOME_INFRASTRUCTURE else None
+        closed = [
+            attempt
+            for attempt in self._tip_attempts(head)
+            if (incumbent is None or attempt["id"] != incumbent["id"])
+            and (
+                attempt["outcome"] == OUTCOME_SUPERSEDED
+                or attempt["outcome"] == OUTCOME_INFRASTRUCTURE
+                and self._no_run_closure(attempt["outcome_detail"])
+            )
+            and attempt["cancelled_at"] is None
+            and not self._cancelling(attempt)
+            and attempt["dispatch_state"] in ("accepted", "sending", "uncertain")
+            and now - (attempt["sent_at"] or attempt["dispatched_at"]) <= SLOW_DISPATCH_WINDOW_SECONDS
+        ]
+        if not closed:
+            return False
+        if len(self._late_run_scans) > 64:
+            self._late_run_scans.clear()
+        self._late_run_scans[key] = now
+        try:
+            with self._lock.unlocked():
+                found = candidate_ci.late_runs(closed)
+        except Exception as error:  # noqa: BLE001 - the scan is an optimisation; the next one retries
+            self._reasons.append(f"head {head['id']}: cannot search closed CI attempts for late runs: {error}")
+            return False
+        if not found or not self._source_head_current(head) or not self.setting("publication_enabled"):
+            return False
+        now = self.clock()
+        cancelling = self._late_cancel_runs()
+        found = [late for late in found if late.run.run_id not in cancelling]
+        current = self._current_attempt(head)
+        if current is not None and current["outcome"] == OUTCOME_SUPERSEDED:
+            return False  # an operator retry or a supersession is under way; the next dispatch decides
+        incumbent = current if current is not None and current["outcome"] != OUTCOME_INFRASTRUCTURE else None
+        if incumbent is not None and any(late.attempt["id"] == incumbent["id"] for late in found):
+            return False  # the current attempt changed during the scan
+        keep = None  # (rank, late run or None for the incumbent)
+        if incumbent is not None:
+            keep = (self._incumbent_rank(incumbent), None)
+        if incumbent is None or incumbent["outcome"] == OUTCOME_PENDING:
+            members = self._members(head["id"])
+            for late in found:
+                rank = None
+                late_closure = late.attempt["outcome"] == OUTCOME_INFRASTRUCTURE and self._no_run_closure(
+                    late.attempt["outcome_detail"]
+                )
+                if not late.owner:
+                    pass  # a duplicate of an attempt's own run is never adopted, only cancelled
+                elif late.run.status == "completed":
+                    if late_closure and self._late_pass_counts(head, candidate_ci, late, members):
+                        rank = (0, 0.0, int(late.run.run_id))
+                elif late_closure or late.attempt["outcome"] == OUTCOME_SUPERSEDED:
+                    live = live_rank(late.run)
+                    rank = None if live is None else (1 + live[0], *live[1:])
+                if rank is not None and (keep is None or rank < keep[0]):
+                    keep = (rank, late)
+        if keep is None:
+            return False
+        kept = keep[1]
+        if kept is not None and not self._adopt_late_run(head, incumbent, kept, now):
+            return False
+        kept_attempt = incumbent["id"] if kept is None else kept.attempt["id"]
+        kept_run = (incumbent or {}).get("run_id") if kept is None else kept.run.run_id
+        losers = list(found)
+        if kept is not None and incumbent is not None and incumbent["run_id"]:
+            # The incumbent's own run, as last observed, goes the same way as any other duplicate.
+            run = SimpleNamespace(
+                run_id=incumbent["run_id"],
+                status=incumbent["run_status"],
+                created_at=incumbent["run_created_at"],
+            )
+            losers.append(LateRun(self.store.row("ci_attempts", {"id": incumbent["id"]}) or incumbent, run, True))
+        self._cancel_late_runs(
+            head,
+            [late for late in losers if late.run.status in ("queued", "in_progress") and late.run.run_id != kept_run],
+            kept_attempt,
+            now,
+        )
+        return kept is not None
+
+    def _incumbent_rank(self, attempt: dict[str, Any]) -> tuple:
+        """`_reconcile_late_runs`'s rank of the current attempt, from its last observation."""
+        if attempt["outcome"] != OUTCOME_PENDING or attempt["run_status"] == "completed":
+            return (0, float("-inf"), 0)  # a result is in, or being verified: keep it
+        if not attempt["run_id"]:
+            return (3, 0.0, 0)
+        status = "in_progress" if attempt["run_status"] == "in_progress" else "queued"
+        when = attempt["run_started_at"] if status == "in_progress" else None
+        when = when if when is not None else attempt["run_created_at"]
+        # The incumbent wins ties: it sorts before a late run of the same status and time.
+        return (1 + (status == "queued"), float("inf") if when is None else when, -1)
+
+    def _late_pass_counts(self, head: dict[str, Any], candidate_ci, late, members) -> bool:
+        """Whether a late run's verified pass may land the head (decision 304, controller.md "Late runs").
+
+        The run is the ledger's owner of a closed attempt with a verified result artifact for that
+        attempt's frozen request, read as for a current attempt (`SourceCandidateCI.late_runs`). Its
+        attempt closed as an infrastructure failure because no run appeared in time
+        (`_no_run_closure`; a `readopted-over:` set-aside keeps that), was never cancelled and is not
+        `superseded`. The attempt and its frozen request are exactly the head as it
+        stands: batch, version, tip, base and accepted members. The head's base is still `main` as
+        last read. Adoption only makes the attempt current again: its result is then observed,
+        promoted and re-verified (`verify_promotion`, fresh approval) by the ordinary path."""
+        attempt = self.store.row("ci_attempts", {"id": late.attempt["id"]})
+        if (
+            attempt is None
+            or attempt["outcome"] != OUTCOME_INFRASTRUCTURE
+            or not self._no_run_closure(attempt["outcome_detail"])
+            or attempt["cancelled_at"] is not None
+            or self._cancelling(attempt)
+            or attempt["request_id"] != late.attempt["request_id"]
+            or (attempt["batch_id"], attempt["batch_version"], attempt["head_sha"], attempt["base_sha"])
+            != (head["id"], head["version"], head["tip"], head["base"])
+        ):
+            return False
+        if not late.owner or late.run.status != "completed" or late.result is None:
+            return False
+        if late.result.get("classification") != "passed":
+            return False
+        if self._canonical is None or head["base"] != self._canonical:
+            return False  # stale relative to main: the head is rebased, never promoted on an old base
+        try:
+            return bool(candidate_ci.late_pass_matches(attempt["id"], head, members))
+        except Exception:  # noqa: BLE001 - an unreadable request is never adopted
+            return False
+
+    def _set_aside_newer(self, attempts: list[dict[str, Any]], adopted: dict[str, Any], run_id: str) -> None:
+        """Inside the caller's transaction: after `adopted` is pending again, keep every newer closed
+        attempt in `attempts` from being the current one (`_current_attempt`). A rejected receipt
+        becomes superseded; any other keeps its outcome, so the retry count stands."""
+        candidate_ci = self._candidate_coordinator(attempt_id=adopted["id"])
+        for newer in attempts:
+            if newer["id"] <= adopted["id"]:
+                continue
+            if newer["dispatch_state"] == "rejected":
+                match = {"id": newer["id"]}
+                if candidate_ci is not None:
+                    match.update(dispatch_state="rejected", outcome=newer["outcome"])
+                self.store.update("ci_attempts", match, outcome=OUTCOME_SUPERSEDED)
+            elif newer["outcome"] != OUTCOME_PENDING and not newer["outcome_detail"].startswith(READOPTED_OVER):
+                self.store.update(
+                    "ci_attempts",
+                    {key: newer[key] for key in ("id", "outcome", "outcome_detail")},
+                    outcome_detail=f"{READOPTED_OVER} attempt {adopted['id']} re-adopted run {run_id}; "
+                    f"{newer['outcome_detail']}",
+                )
+
+    def _adopt_late_run(self, head: dict[str, Any], incumbent: dict[str, Any] | None, late, now: float) -> bool:
+        """Make `late`'s closed attempt the head's current attempt again, bound to its run, and set
+        the incumbent pending attempt aside as superseded (its run is cancelled). Compare-and-set on
+        both rows: False, with nothing changed, when either moved since the scan."""
+        attempt, run = late.attempt, late.run
+        reason = f"attempt {attempt['id']} adopted late run {run.run_id} ({run.status})"
+
+        class Moved(Exception):
+            pass
+
+        try:
+            with self.store.transaction():
+                changed = self.store.update(
+                    "ci_attempts",
+                    {key: attempt[key] for key in ("id", "outcome", "dispatch_state", "cancelled_at", "request_id")},
+                    outcome=OUTCOME_PENDING,
+                    outcome_detail="",
+                    run_id=run.run_id,
+                    run_attempt=run.attempt,
+                    run_status=run.status,
+                    run_conclusion=run.conclusion,
+                    run_created_at=run.created_at,
+                    run_started_at=run.started_at,
+                    run_updated_at=None,
+                    run_completed_at=None,
+                    last_progress_at=now,
+                    needs_observation=1,
+                )
+                if changed != 1:
+                    raise Moved
+                if incumbent is not None and (
+                    self.store.update(
+                        "ci_attempts",
+                        {key: incumbent[key] for key in ("id", "outcome", "request_id", "run_id")},
+                        outcome=OUTCOME_SUPERSEDED,
+                        outcome_detail=f"{READOPTED_OVER} {reason}, further along",
+                    )
+                    != 1
+                ):
+                    raise Moved  # rolls the adoption back with it
+                self._adopt_late_run_record(head, attempt, run, incumbent, now)
+        except Moved:
+            return False
+        self._settle_accepted(head, attempt, now)
+        self.log.info("head %s: %s", head["id"], reason)
+        self._reasons.append(f"head {head['id']}: {reason}")
+        return True
+
+    def _adopt_late_run_record(self, head, attempt, run, incumbent, now) -> None:
+        """Inside `_adopt_late_run`'s transaction: set newer closed attempts aside, count and journal."""
+        self._set_aside_newer(self._tip_attempts(head), attempt, run.run_id)
+        self._count("ci_late_runs_adopted")
+        self.store.journal(
+            now,
+            "late-run-adopted",
+            head["id"],
+            attempt_id=attempt["id"],
+            run_id=run.run_id,
+            status=run.status,
+            verified_pass=run.status == "completed",
+            previous_outcome=attempt["outcome"],
+            previous_detail=attempt["outcome_detail"],
+            over=None if incumbent is None else incumbent["id"],
+        )
+
+    def _late_cancel_runs(self) -> set[str]:
+        """The runs with an open late-run cancel (`late_cancel:<run>` under `state:`)."""
+        rows = self.store.query("SELECT key FROM settings WHERE key LIKE 'state:late_cancel:%'")
+        return {row["key"].rsplit(":", 1)[1] for row in rows}
+
+    def _cancel_late_runs(self, head: dict[str, Any], losers: list, kept_attempt: int, now: float) -> None:
+        """Cancel live owned runs GitHub created late for closed attempts, while another build of the
+        same tip is kept.
+
+        Each run's ownership row is the authority (`SourceCandidateCI.cancel_run`); a run created
+        `ZOMBIE_RUN_AGE_SECONDS` ago or more, or of unknown age, is left alone. Before the request is
+        sent the run gets a durable `late_cancel:<run>` record, which `_settle_late_cancels` retries
+        with the outbox's backoff, whatever happens to the head meanwhile, until GitHub accepts the
+        cancel or reports the run completed. The attempt itself is not marked cancelled, so later
+        searches still find any further run GitHub creates for it; a run with an open record is never
+        adopted or re-adopted. Nothing is sent while publication is disabled."""
+        reason = f"late duplicate of the build kept by attempt {kept_attempt}"
+        open_runs = self._late_cancel_runs()
+        for late in losers:
+            run, attempt = late.run, late.attempt
+            if run.created_at is None or now - run.created_at >= ZOMBIE_RUN_AGE_SECONDS:
+                continue
+            if run.run_id in open_runs:
+                continue  # already being cancelled
+            row = self.store.row("ci_attempts", {"id": attempt["id"]})
+            if (
+                not self.setting("publication_enabled")
+                or row is None
+                or row["request_id"] != attempt["request_id"]
+                or run.run_id == row["run_id"]
+                and row["outcome"] == OUTCOME_PENDING
+                or row["outcome"] == OUTCOME_PENDING
+                and row["id"] != kept_attempt
+            ):
+                continue  # publication stopped, or the run or its attempt is current again
+            intent = {
+                "attempt_id": attempt["id"],
+                "batch_id": head["id"],
+                "kept": kept_attempt,
+                "reason": reason,
+                "created_at": run.created_at,
+                "at": now,
+                "tries": 0,
+            }
+            with self.store.transaction():
+                self._set_state(f"late_cancel:{run.run_id}", intent)
+            open_runs.add(run.run_id)
+            self._send_late_cancel(run.run_id, intent, now)
+
+    def _send_late_cancel(self, run_id: str, intent: dict[str, Any], now: float) -> None:
+        """One cancel request for a late run's open record: settled (dropped) when GitHub accepts it or
+        reports the run completed, else backed off. Given up only once the run is
+        `ZOMBIE_RUN_AGE_SECONDS` old. Journals `ci-cancelled` (`late: true`) for the first try and
+        for the outcome."""
+        key = f"late_cancel:{run_id}"
+        try:
+            candidate_ci = self._candidate_coordinator(attempt_id=intent["attempt_id"])
+            if candidate_ci is None:
+                raise ControllerError("no-coordinator", "the late run's CI coordinator is not enabled")
+            with self._lock.unlocked():
+                result = candidate_ci.cancel_run(run_id)
+            error = None
+        except Exception as caught:  # noqa: BLE001 - retried with backoff
+            result, error = f"failed: {str(caught)[:200]}", caught
+        now = max(now, self.clock())
+        expired = now - intent["created_at"] >= ZOMBIE_RUN_AGE_SECONDS
+        with self.store.transaction():
+            if self._state(key) is None:
+                return  # settled meanwhile
+            if error is None or expired:
+                self.store.execute("DELETE FROM settings WHERE key=?", (f"state:{key}",))
+                if error is None:
+                    self._count("ci_runs_cancelled")
+                    self._count("ci_late_runs_cancelled")
+            else:
+                tries = int(intent.get("tries", 0)) + 1
+                backoff = min(
+                    int(self.setting("outbox_retry_seconds")) * (2 ** min(20, tries - 1)),
+                    int(self.setting("outbox_retry_max_seconds")),
+                )
+                retry_at = max(now + backoff, self._error_retry_at(error))
+                self._set_state(key, dict(intent, tries=tries, retry_at=retry_at))
+            if error is None or expired or not intent.get("tries"):
+                self.store.journal(
+                    now,
+                    "ci-cancelled",
+                    intent["batch_id"],
+                    attempt_id=intent["attempt_id"],
+                    run_id=run_id,
+                    superseded_by=intent["kept"],
+                    reason=intent["reason"],
+                    late=True,
+                    result=result if not expired or error is None else f"gave-up: {result}",
+                )
+        if error is not None:
+            self.log.warning("cancelling late CI run %s failed: %s", run_id, error)
+
+    def _settle_late_cancels(self, now: float) -> None:
+        """Retry every open late-run cancel that is due (`_cancel_late_runs`), while publication is
+        enabled. Blocks nothing."""
+        if not self.setting("publication_enabled"):
+            return
+        for row in self.store.query(
+            "SELECT key, value FROM settings WHERE key LIKE 'state:late_cancel:%' ORDER BY key"
+        ):
+            intent = loads(row["value"], {})
+            if not intent or intent.get("retry_at", 0) > now:
+                continue
+            self._send_late_cancel(row["key"].rsplit(":", 1)[1], intent, now)
+
     def _ci(self, head: dict[str, Any], now: float) -> None:
         attempt = self._current_attempt(head)
+        if attempt is not None and attempt["outcome"] == OUTCOME_PENDING:
+            # Observed before the late-run search, so the search ranks its run as it stands.
+            self._advance_attempt(head, attempt, now)
+        if self._reconcile_late_runs(head, now):
+            attempt = self._current_attempt(head)
+            if attempt is not None and attempt["outcome"] == OUTCOME_PENDING:
+                self._advance_attempt(head, attempt, now)
+        if attempt is not None:
+            attempt = self.store.row("ci_attempts", {"id": attempt["id"]}) or attempt
         if attempt is None or attempt["outcome"] == OUTCOME_SUPERSEDED:
             self._dispatch(head, now, retry=0)
             return
-        if attempt["outcome"] == OUTCOME_PENDING:
-            self._advance_attempt(head, attempt, now)
-            attempt = self.store.row("ci_attempts", {"id": attempt["id"]}) or attempt
         if attempt["outcome"] == OUTCOME_PENDING:
             self._reasons.append(f"head {head['id']} waits for CI run {attempt['run_id'] or '(not yet found)'}")
         elif attempt["outcome"] == OUTCOME_INFRASTRUCTURE:
@@ -7361,10 +10643,23 @@ class Controller:
             retries = sum(a["dispatch_state"] != "rejected" for a in failures)
             limit = int(self.setting("infrastructure_failure_limit"))
             rejected = attempt["dispatch_state"] == "rejected"
+            late_due = 0.0
+            if self._no_run_closure(attempt["outcome_detail"]) and self._candidate_coordinator(batch_id=head["id"]):
+                # Decision 304: while GitHub creates runs late, wait as long again before sending
+                # another build of the tip, whichever backoff applies; a late run found meanwhile is
+                # adopted instead (`_reconcile_late_runs`, source-candidate CI only).
+                timeout = self._dispatch_timeout(now)
+                if timeout > int(self.setting("dispatch_timeout_seconds")):
+                    late_due = (attempt["last_observed_at"] or attempt["dispatched_at"]) + timeout
             # Proven non-sends (`rejected`) are not counted: they cost no CI run. Once the limit is
             # reached (or a backoff begun on an earlier version is still running) the queue backs off
             # automatically; it never waits for an operator.
             if limit and not rejected and (retries >= limit or self._state("infrastructure_backoff")):
+                if now < late_due:
+                    self._reasons.append(
+                        f"head {head['id']}: GitHub is creating runs late; re-dispatch at {late_due:.0f}"
+                    )
+                    return
                 if self._infrastructure_backoff(head, attempt, retries, now):
                     return
                 self._dispatch(head, now, retry=retries)
@@ -7374,7 +10669,7 @@ class Controller:
             exponent = min(3, max(0, len(failures) - retries - 1 if rejected else retries - 1))
             backoff = int(self.setting("infrastructure_retry_backoff_seconds")) * (2 ** max(0, exponent))
             due = (attempt["last_observed_at"] or attempt["dispatched_at"]) + backoff
-            due = max(due, attempt.get("dispatch_retry_at") or 0)
+            due = max(due, attempt.get("dispatch_retry_at") or 0, late_due)
             if now < due:
                 self._reasons.append(f"head {head['id']}: re-dispatch after infrastructure failure at {due:.0f}")
                 return
@@ -7389,6 +10684,27 @@ class Controller:
                 self._create_task(head, TASK_REPAIR, head["base"], diagnostics, now, ci_attempt_id=attempt["id"])
             self._reasons.append(f"head {head['id']} waits for a worker to claim its repair task")
         elif attempt["outcome"] == OUTCOME_PASS:
+            if not self._attested_still_counts(head, attempt):
+                # Passed as an attested landing, but its attestation no longer counts: stage it in full.
+                with self.store.transaction():
+                    self._set_state(self._fallback_key(attempt["head_sha"], attempt["base_sha"]), True)
+                    self.store.update(
+                        "ci_attempts",
+                        {"id": attempt["id"], "outcome": OUTCOME_PASS},
+                        outcome=OUTCOME_SUPERSEDED,
+                        outcome_detail="attested-fallback: the attestation no longer counts against main",
+                    )
+                    self._count("attested_landing_fallbacks")
+                    self.store.journal(
+                        now,
+                        "attested-landing-fallback",
+                        head["id"],
+                        attempt_id=attempt["id"],
+                        tip=attempt["head_sha"],
+                        detail="the attestation no longer counts against main",
+                    )
+                self._dispatch(head, now, retry=0)
+                return
             self._infrastructure_recovered(head, attempt, now)
             self._promote(head, attempt, now)
 
@@ -7479,6 +10795,39 @@ class Controller:
                 "landed_on_base": result.landed_on_base,
             }
 
+    def _dissolve_batch(self, batch: dict[str, Any], reason: str, actor: str, now: float) -> int:
+        """Remove a live batch, returning its members to waiting at their original age with their
+        approvals kept: open tasks superseded, claims released, pre-rebases discarded. Called inside
+        the caller's transaction and lock; the caller cancels the batch's runs afterwards
+        (`_cancel_superseded_runs`). Returns how many members went back to waiting."""
+        members = self._members(batch["id"])
+        for stale in self.store.rows("tasks", {"batch_id": batch["id"], "state": TASK_OPEN}):
+            self.store.update("tasks", {"id": stale["id"]}, state=TASK_SUPERSEDED, resolved_at=now, resolution=reason)
+        for claim in self._active_claims(batch["id"]):
+            self._release_claim(claim, "superseded", now)
+        self._set_pre_rebase(batch, "", now)
+        self._return_members(batch, members, reason, now)
+        self.store.journal(now, reason, batch["id"], actor=actor, state=batch["state"], members=len(members))
+        self._discard_pre_rebase(reason, now, batch)
+        self.store.update("batches", {"id": batch["id"]}, state=BATCH_REMOVED)
+        self.store.journal(now, "batch-removed", batch["id"], reason=reason)
+        self._clear_admission_state(batch["id"])
+        return sum(1 for member in members if not member["withdrawn"])
+
+    def _dissolve_open_batches(self, actor: str, now: float) -> list[int]:
+        """Sprint mode switched on (`sprint_label`): dissolve every open batch except the emergency
+        batch and a head the emergency batch evicted (`_eviction`, which becomes the head again), so
+        only sprint-labelled inputs form the next batches. The head is never touched. Called inside
+        the caller's transaction; the caller cancels the returned batches' runs after it."""
+        batches = [
+            batch
+            for batch in self.store.rows("batches", {"repository": self.repository, "state": BATCH_OPEN}, order="id")
+            if batch["urgent"] != URGENT_EMERGENCY and not self._eviction(batch)
+        ]
+        for batch in batches:
+            self._dissolve_batch(batch, "sprint-evicted", actor, now)
+        return [batch["id"] for batch in batches]
+
     def evict_native(self, repo: str, actor: str, *, withdraw: Sequence[int] = ()) -> dict[str, Any]:
         """Operator: break apart every live batch (the head and the open batches) that holds a Forgejo
         member or a GitHub PR named in `withdraw`, for when the Forgejo source cannot be used.
@@ -7515,27 +10864,7 @@ class Controller:
             # no insertion can place a returned input into a batch being removed or re-place a named PR.
             with self.store.transaction():
                 for batch in affected:
-                    members = self._members(batch["id"])
-                    for stale in self.store.rows("tasks", {"batch_id": batch["id"], "state": TASK_OPEN}):
-                        self.store.update(
-                            "tasks",
-                            {"id": stale["id"]},
-                            state=TASK_SUPERSEDED,
-                            resolved_at=now,
-                            resolution="native-evicted",
-                        )
-                    for claim in self._active_claims(batch["id"]):
-                        self._release_claim(claim, "superseded", now)
-                    self._set_pre_rebase(batch, "", now)
-                    self._return_members(batch, members, "native-evicted", now)
-                    returned += sum(1 for member in members if not member["withdrawn"])
-                    self.store.journal(
-                        now, "native-evicted", batch["id"], actor=actor, state=batch["state"], members=len(members)
-                    )
-                    self._discard_pre_rebase("native-evicted", now, batch)
-                    self.store.update("batches", {"id": batch["id"]}, state=BATCH_REMOVED)
-                    self.store.journal(now, "batch-removed", batch["id"], reason="native-evicted")
-                    self._clear_admission_state(batch["id"])
+                    returned += self._dissolve_batch(batch, "native-evicted", actor, now)
                 withdrawn = {
                     number: self._withdraw(repo, number, "cancelled", actor)["withdrawn"] for number in sorted(named)
                 }
@@ -7706,7 +11035,7 @@ class Controller:
         return [
             a
             for a in self.store.rows("ci_attempts", {"batch_id": head["id"], "batch_version": head["version"]})
-            if a["head_sha"] == head["tip"] and a["base_sha"] == head["base"]
+            if a["head_sha"] == head["tip"] and a["base_sha"] == head["base"] and a["early"] != EARLY_PENDING
         ]
 
     def _source_head_current(self, head, attempt=None):
@@ -7729,7 +11058,9 @@ class Controller:
         candidate_ci = self._candidate_coordinator(batch_id=head["id"])
         if candidate_ci is not None:
             with self._lock.unlocked():
-                live = candidate_ci.live_attempt(attempts, discover_completed=True)
+                live = candidate_ci.live_attempt(
+                    attempts, discover_completed=True, exclude_runs=self._late_cancel_runs()
+                )
             if not self._source_head_current(head):
                 raise ControllerError("head-changed", "source head changed during live CI discovery")
             return None if live is None else live[1]
@@ -7771,7 +11102,7 @@ class Controller:
             qualified = None
             if candidate_ci is not None:
                 with self._lock.unlocked():
-                    qualified = candidate_ci.live_attempt(attempts)
+                    qualified = candidate_ci.live_attempt(attempts, exclude_runs=self._late_cancel_runs())
                 if not self._source_head_current(head):
                     return True
             run = (
@@ -7822,14 +11153,11 @@ class Controller:
             )
             if changed != 1:
                 return True
-            # A late live run belongs to a previously sent attempt, including its
-            # existing candidate ref. Newer rejected receipts must not hide it.
-            for rejected in attempts:
-                if rejected["id"] > attempt["id"] and rejected["dispatch_state"] == "rejected":
-                    match = {"id": rejected["id"]}
-                    if candidate_ci is not None:
-                        match.update(dispatch_state="rejected", outcome=rejected["outcome"])
-                    self.store.update("ci_attempts", match, outcome=OUTCOME_SUPERSEDED)
+            # A late live run belongs to a previously sent attempt, including its existing candidate
+            # ref. Newer rejected receipts must not hide it, and a newer sent attempt that already
+            # closed (an infrastructure failure whose own run never appeared) would otherwise stay the
+            # current attempt, so the re-adopted run would never be observed.
+            self._set_aside_newer(attempts, attempt, run.run_id)
             self._count("ci_readoptions")
             self.store.journal(
                 now,
@@ -7875,7 +11203,9 @@ class Controller:
             if a["cancelled_at"] is not None and a["run_id"]
         }
 
-    def _cancel_superseded_runs(self, batch_id: int, now: float, *, reason: str, by: int | None = None) -> None:
+    def _cancel_superseded_runs(
+        self, batch_id: int, now: float, *, reason: str, by: int | None = None, only: int | None = None
+    ) -> None:
         """Cancel the run of every attempt of the batch other than `by` that is still live as last observed.
 
         Called after a new attempt `by` is dispatched, and after the batch lands, is removed or has its
@@ -7885,11 +11215,13 @@ class Controller:
         run lookup or cancel request leaves a durable cancel intent (`_write_cancel_intent`), retried
         with backoff until the run is settled (`_settle_cancel_intents`); it never holds anything back.
         The attempt is recorded as cancelled either way, so observation and the re-adoption of live
-        runs leave its run alone.
+        runs leave its run alone. `only` limits all this to that one attempt (an invalid early run).
         """
         adopted = self.store.row("ci_attempts", {"id": by}) if by is not None else None
         protected_run = adopted["run_id"] if adopted is not None else None
         for attempt in self.store.rows("ci_attempts", {"batch_id": batch_id}, order="id"):
+            if only is not None and attempt["id"] != only:
+                continue
             if (
                 self.candidate_ci is None
                 and self.mixed_ci is None
@@ -8026,9 +11358,11 @@ class Controller:
         return None, f"no published Lake map for the base {searched}{last_error}"
 
     def _base_cache_ready(self, head: dict[str, Any], now: float) -> bool:
-        """Whether the head may be dispatched on its base: the staging build must never start from a
-        `main` revision whose Lake cache is not published. False records the wait (a reason, one
-        `base-cache-wait` journal entry per base and, after `base_cache_alert_seconds`, one alert)."""
+        """Whether the head may be dispatched on its base now. A base with no published Lake map does
+        not hold the head (decision 425, A0): staging may build cold, and a passing staging run
+        publishes its tip's map before promotion, so the dispatch goes ahead and journals
+        `dispatch-unpublished-base` with the reason. False only when the head moved or publication
+        was turned off during the unlocked probe; the next pass decides."""
         endpoint = self.setting("base_cache_endpoint")
         if self.revision_map_probe is None or not endpoint:
             return True
@@ -8036,65 +11370,37 @@ class Controller:
             return True  # source-candidate CI reads its own cache scope
         base = head["base"]
         known = self._base_cache.get(base)
-        recheck = int(self.setting("base_cache_recheck_seconds"))
-        if known is None or (known[0] is None and now - known[1] >= recheck):
+        if known is None or (known[0] is None and now - known[1] >= BASE_CACHE_MISS_SECONDS):
             with self._lock.unlocked():
                 covering, detail = self._covering_revision(base, endpoint)
-            if len(self._base_cache) > 256:
-                self._base_cache.clear()
-            known = self._base_cache[base] = (covering, now, detail)
             current = self.store.row("batches", {"id": head["id"]})
             if current is None or any(current[key] != head[key] for key in ("state", "version", "tip", "base")):
                 return False  # the head moved during the probe; the next pass decides
+            if not self.setting("publication_enabled"):
+                return False  # turned off during the probe; `_dispatch` reports it on the next pass
+            if len(self._base_cache) > 256:
+                self._base_cache.clear()
+            known = self._base_cache[base] = (covering, now, detail)
         covering, _, detail = known
-        wait = self._state("base_cache_wait")
         if covering is not None:
-            if wait:
-                with self.store.transaction():
-                    self._set_state("base_cache_wait", None)
-                    if wait["base"] == base:
-                        self.store.journal(
-                            now,
-                            "base-cache-published",
-                            head["id"],
-                            base=base,
-                            revision=covering,
-                            waited_seconds=now - wait["since"],
-                        )
             return True
-        if head["urgent"] == URGENT_EMERGENCY:
-            with self.store.transaction():
-                self.store.journal(
-                    now, "dispatch-unpublished-base", head["id"], version=head["version"], base=base, detail=detail
-                )
-            return True
-        if not wait or wait["base"] != base or wait["batch_id"] != head["id"]:
-            wait = {"batch_id": head["id"], "base": base, "since": now, "detail": detail, "alerted_at": None}
-            with self.store.transaction():
-                self._set_state("base_cache_wait", wait)
-                self.store.journal(
-                    now, "base-cache-wait", head["id"], version=head["version"], base=base, detail=detail
-                )
-        elif wait["detail"] != detail:
-            wait["detail"] = detail
-            with self.store.transaction():
-                self._set_state("base_cache_wait", wait)
-        alert_after = int(self.setting("base_cache_alert_seconds"))
-        if alert_after and wait["alerted_at"] is None and now - wait["since"] >= alert_after:
-            wait["alerted_at"] = now
-            record = {
-                "action": "waiting for a published base cache",
-                "batch_id": head["id"],
-                "version": head["version"],
-                "cause": f"no Lake cache is published for base {base} after {now - wait['since']:.0f}s: {detail}",
-                "detail": "staging is not dispatched until it is; publish the base's cache (main push CI or by hand)",
-            }
-            with self.store.transaction():
-                self._set_state("base_cache_wait", wait)
-                self.store.journal(now, "base-cache-alert", head["id"], base=base, waited_seconds=now - wait["since"])
-                self._notify(f"base-cache-wait:{head['id']}:{base}", record)
-        self._reasons.append(f"head {head['id']} waiting for base {base} cache to be published ({detail})")
-        return False
+        reason = (
+            "emergency batch"
+            if head["urgent"] == URGENT_EMERGENCY
+            else "no wait for a published base (decision 425); staging may build cold and publishes the tip's map"
+        )
+        with self.store.transaction():
+            self.store.journal(
+                now,
+                "dispatch-unpublished-base",
+                head["id"],
+                version=head["version"],
+                base=base,
+                detail=detail,
+                reason=reason,
+            )
+        self._reasons.append(f"head {head['id']} dispatching on base {base} with no published Lake cache ({detail})")
+        return True
 
     def _dispatch(self, head: dict[str, Any], now: float, retry: int) -> None:
         candidate_ci = self._candidate_coordinator(batch_id=head["id"])
@@ -8148,6 +11454,9 @@ class Controller:
                     repair_outputs_revs=dumps(repair_outputs_revs),
                     request_id=request_id,
                     dispatch_state="prepared",
+                    dispatch_kind=DISPATCH_STAGING
+                    if candidate_ci is not None
+                    else self._dispatch_kind(head, head["tip"], head["base"], head["attestation"]),
                 )
                 if candidate_ci is not None:
                     candidate_ci.freeze(attempt_id, members, prepared=prepared)
@@ -8188,7 +11497,10 @@ class Controller:
             return
         repair_outputs_revs = loads(attempt["repair_outputs_revs"], [])
         members = [m["number"] for m in self._members(head["id"])]
-        branch = self.staging_candidate_ref(attempt_id, head["version"])
+        # An early attempt keeps the branch name it was sent under after its batch adopts it at a
+        # later version (`ci_attempts.generation`).
+        generation = attempt.get("generation")
+        branch = self.staging_candidate_ref(attempt_id, head["version"] if generation is None else generation)
         sending = False
         try:
             # The candidate exists only in the service's clone until it is retained on GitHub; CI checks it
@@ -8211,7 +11523,11 @@ class Controller:
                 if not self.setting("publication_enabled"):
                     return
             else:
-                retained_ref = self.batch_ref(head["id"], head["version"])
+                retained_ref = (
+                    self.pre_rebased_ref(head["id"], head["tip"])
+                    if attempt.get("early") == EARLY_PENDING
+                    else self.batch_ref(head["id"], head["version"])
+                )
                 retained = self.store.row("outbox", {"key": f"retain:{retained_ref}:{head['tip']}"})
                 if retained is None or retained["state"] != "done":
                     self.source.update_ref(self.repository, retained_ref, head["tip"])
@@ -8242,6 +11558,8 @@ class Controller:
                     batch_id=str(head["id"]),
                     members=members,
                     repair_outputs_revs=repair_outputs_revs,
+                    # Only an attested landing passes the flag, so older execution ports keep working.
+                    **({"attested": True} if attempt.get("dispatch_kind") == DISPATCH_ATTESTED else {}),
                 )
         except Exception as error:  # noqa: BLE001
             uncertain = sending and not isinstance(error, DispatchNotAccepted)
@@ -8324,7 +11642,7 @@ class Controller:
             )
             if not changed:
                 return
-            if head["first_dispatch_at"] is None:
+            if head["first_dispatch_at"] is None and current.get("early") != EARLY_PENDING:
                 self.store.update(
                     "batches",
                     {"id": head["id"], "first_dispatch_at": None},
@@ -8476,7 +11794,7 @@ class Controller:
                 return
         if run is None:
             # An unknown (`sending`/`uncertain`) dispatch with no run is resent after the same timeout.
-            if now - (attempt["sent_at"] or attempt["dispatched_at"]) >= int(self.setting("dispatch_timeout_seconds")):
+            if now - (attempt["sent_at"] or attempt["dispatched_at"]) >= self._dispatch_timeout(now):
                 values.update(outcome=OUTCOME_INFRASTRUCTURE, outcome_detail="no-run: the dispatch produced no run")
                 self.store.journal(
                     now, "ci-infrastructure", head["id"], attempt_id=attempt["id"], detail=values["outcome_detail"]
@@ -8607,16 +11925,19 @@ class Controller:
                     outcome_detail="; ".join(f"{context}: {statuses[context].description}" for context in failed),
                     diagnostics=dumps(findings),
                 )
-                self._count("ci_source_failures")
-                self.store.journal(
-                    now,
-                    "ci-source-failure",
-                    head["id"],
-                    attempt_id=attempt["id"],
-                    run_id=run.run_id,
-                    findings=len(findings),
-                    contexts=failed,
-                )
+                if attempt.get("dispatch_kind") == DISPATCH_ATTESTED:
+                    self._attested_fallback(head, attempt, run, values, now)
+                else:
+                    self._count("ci_source_failures")
+                    self.store.journal(
+                        now,
+                        "ci-source-failure",
+                        head["id"],
+                        attempt_id=attempt["id"],
+                        run_id=run.run_id,
+                        findings=len(findings),
+                        contexts=failed,
+                    )
             else:
                 values.update(outcome=OUTCOME_PASS, outcome_detail=status.description)
                 self._count("ci_passes")
@@ -8642,11 +11963,44 @@ class Controller:
                 self._reasons.append(f"head {head['id']}: run {run.run_id} failed, waiting for its log")
                 self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
                 return
-            # The finalizer's "did not complete" status says the build produced no verdict at all.
-            no_verdict = status.description.lower().startswith("infrastructure") or (
-                status.description == INCOMPLETE_BUILD_DESCRIPTION
+            scope = statuses["scope"]
+            guard = statuses["bump-guard"]
+            see_scope = status.description.startswith(SCOPE_CHECK_DESCRIPTION)
+            bump_rejected = (
+                bound["bump-guard"]
+                and guard.state != "success"
+                and guard.description.startswith(BUMP_REJECTED_DESCRIPTION)
             )
-            if no_verdict or (infrastructure and not source):
+            if see_scope and not bound["scope"]:
+                # The report step posts `build` before `scope`: the verdict this one points at may not
+                # be published yet. Wait for it; a run that never publishes it delivered no verdict,
+                # unless its log has a source finding, which still decides as it did before.
+                if now - values["run_completed_at"] < LOG_GRACE_SECONDS:
+                    self._reasons.append(f"head {head['id']}: run {run.run_id} failed, waiting for its scope status")
+                    self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
+                    return
+            # The finalizer's "did not complete" status says the build produced no verdict at all, and
+            # the not-built descriptions say the build never ran for a reason outside the source.
+            no_verdict = (
+                status.description.lower().startswith("infrastructure")
+                or status.description == INCOMPLETE_BUILD_DESCRIPTION
+                or status.description.startswith(NOT_BUILT_DESCRIPTIONS)
+                or (see_scope and not bound["scope"] and not bump_rejected and not source)
+                or (
+                    see_scope
+                    and bound["scope"]
+                    and scope.state != "success"
+                    and scope.description.startswith(SCOPE_INCOMPLETE_DESCRIPTIONS)
+                )
+            )
+            # A bound scope or bump validator rejection, or a refused Lake configuration, is a verdict on
+            # the source, even when the failed job's log could not be read.
+            decided = (
+                (see_scope and bound["scope"] and scope.state != "success" and not no_verdict)
+                or (see_scope and bump_rejected)
+                or status.description.startswith(CONFIG_REJECTED_DESCRIPTION)
+            )
+            if no_verdict or (infrastructure and not source and not decided):
                 values.update(
                     outcome=OUTCOME_INFRASTRUCTURE, outcome_detail=f"infrastructure-failure: {status.description}"
                 )
@@ -8660,16 +12014,38 @@ class Controller:
                 values.update(
                     outcome=OUTCOME_SOURCE_FAILURE, outcome_detail=status.description, diagnostics=dumps(findings)
                 )
-                self._count("ci_source_failures")
-                self.store.journal(
-                    now,
-                    "ci-source-failure",
-                    head["id"],
-                    attempt_id=attempt["id"],
-                    run_id=run.run_id,
-                    findings=len(findings),
-                )
+                if attempt.get("dispatch_kind") == DISPATCH_ATTESTED:
+                    self._attested_fallback(head, attempt, run, values, now)
+                else:
+                    self._count("ci_source_failures")
+                    self.store.journal(
+                        now,
+                        "ci-source-failure",
+                        head["id"],
+                        attempt_id=attempt["id"],
+                        run_id=run.run_id,
+                        findings=len(findings),
+                    )
         self.store.update("ci_attempts", {"id": attempt["id"], "outcome": OUTCOME_PENDING}, **values)
+
+    def _attested_fallback(self, head, attempt, run, values: dict[str, Any], now: float) -> None:
+        """An attested landing that did not pass (decision 200) says nothing about the source: it built
+        nothing, so a missing output or a refused attestation fails it. It is an infrastructure failure,
+        never a source failure (the tip stays not failed, `_tip_failed`), and the next dispatch of this
+        tip and base is full staging (`_dispatch_kind`)."""
+        detail = f"attested-fallback: {values.get('outcome_detail') or 'the attested landing did not pass'}"
+        values.update(outcome=OUTCOME_INFRASTRUCTURE, outcome_detail=detail[:2000], diagnostics=dumps([]))
+        self._set_state(self._fallback_key(attempt["head_sha"], attempt["base_sha"]), True)
+        self._count("attested_landing_fallbacks")
+        self.store.journal(
+            now,
+            "attested-landing-fallback",
+            head["id"],
+            attempt_id=attempt["id"],
+            run_id=run.run_id,
+            tip=attempt["head_sha"],
+            detail=detail[:500],
+        )
 
     def _observe_source_attempt(self, head, attempt, now, *, strict=False):
         """Only the artifact verifier may decide a source candidate's pass or source failure.
@@ -8704,7 +12080,13 @@ class Controller:
             request_row = self.store.row("ci_requests", {"attempt_id": attempt["id"]})
             owned = request_row is not None and request_row["owner_run_id"] is not None
             since = failed["since"] if owned else (attempt["sent_at"] or attempt["dispatched_at"])
-            overdue = now - since >= int(self.setting("dispatch_timeout_seconds"))
+            timeout = self._dispatch_timeout(now)
+            overdue = now - since >= timeout
+            if isinstance(error, NoOwner) and not overdue and timeout > int(self.setting("dispatch_timeout_seconds")):
+                self._reasons.append(
+                    f"head {head['id']}: GitHub is creating runs late; waiting up to {timeout}s "
+                    f"for the run of request {attempt['request_id']}"
+                )
             resend = None
             if isinstance(error, RunDeleted):
                 resend = f"lost-run: {error}; resending"
@@ -9049,8 +12431,8 @@ class Controller:
     ) -> None:
         """After a checkpoint: when the task's last `repair_stall_checkpoints` checkpoints share one
         failure signature (`repair_stall.signature`: the tip and the normalized findings), the task is
-        stalled. The first time, journal it and raise one progress alert quoting the agent's own
-        conclusion; each further identical checkpoint lengthens the backoff before the next claim. A
+        stalled. The first time, journal it and raise one progress alert naming the task, its tip and its
+        findings; each further identical checkpoint lengthens the backoff before the next claim. A
         checkpoint with another signature is progress and ends the stall."""
         limit = int(self.setting("repair_stall_checkpoints"))
         stalls = self._repair_stalls()
@@ -9076,7 +12458,6 @@ class Controller:
         tools_seen = list(
             dict.fromkeys(str(n["tools_revision"])[:120] for n in reversed(run_notes) if n.get("tools_revision"))
         )
-        conclusion = repair_stall.conclusion(notes.get("agent_conclusion"))
         findings = notes.get("repair_checkpoint") or []
         if current is not None and (current.get("signature") != latest or not limit):
             self._end_repair_stall(task, batch, current, now, "a checkpoint with other findings or another tip")
@@ -9103,7 +12484,6 @@ class Controller:
                 "revisions": revisions,
                 "tools": tools_seen[-20:],
                 "findings": repair_stall.describe_findings(findings),
-                "conclusion": conclusion,
             }
             stalls[key] = current
             self._set_state("repair_stalls", stalls)
@@ -9125,7 +12505,7 @@ class Controller:
                 key=f"repair-stalled:{task['id']}:{latest}:{now}",
                 counted=False,
                 channel="progress-alert",
-                extra={"task_id": task["id"], "tip": tip, "signature": latest, "conclusion": conclusion},
+                extra={"task_id": task["id"], "tip": tip, "signature": latest},
             )
             return
         current["checkpoints"] = run
@@ -9138,8 +12518,6 @@ class Controller:
         current["retry_at"] = now + delay
         current["revisions"] = list(dict.fromkeys([*current.get("revisions", []), *revisions]))
         current["tools"] = list(dict.fromkeys([*current.get("tools", []), *tools_seen]))[-20:]
-        if conclusion:
-            current["conclusion"] = conclusion
         stalls[key] = current
         self._set_state("repair_stalls", stalls)
         self.store.journal(
@@ -9151,6 +12529,94 @@ class Controller:
             checkpoints=run,
             retries=current["retries"],
             retry_at=current["retry_at"],
+        )
+
+    def _observe_repair_release(self, task: dict[str, Any], batch_id: int, reason: str, error: str, now: float) -> None:
+        """After a claim of an open task is given back without a result: when its last
+        `repair_stall_releases` releases since its last submission share one reason and normalized
+        error (`repair_stall.release_signature`), the task is stalled. The run is kept per task in
+        `state:repair_release_runs`. The first time, journal it and raise one progress alert quoting
+        the error; the task stays offered (no backoff), because the worker already paces such releases
+        and a fix on any worker should be picked up at once. A release with another error or after a
+        submission ends a release stall; `_observe_repair_stall` and `_settle_repair_stalls` end it too."""
+        if reason in STALL_IGNORED_RELEASES:
+            return
+        limit = int(self.setting("repair_stall_releases"))
+        key = str(task["id"])
+        latest = repair_stall.release_signature(task["tip"], reason, error)
+        submitted = self.store.row("submissions", {"task_id": task["id"]}, order="id DESC")
+        boundary = submitted["id"] if submitted is not None else None
+        runs = dict(self._state("repair_release_runs", {}) or {})
+        run = runs.get(key)
+        if run is None or run.get("signature") != latest or run.get("after") != boundary:
+            run = {"signature": latest, "after": boundary, "count": 0}
+        run["count"] = int(run["count"]) + 1
+        runs[key] = run
+        self._set_state("repair_release_runs", runs)
+        stalls = self._repair_stalls()
+        current = stalls.get(key)
+        if current is not None and current.get("source") != "releases":
+            return  # a checkpoint stall: checkpoints decide it
+        if current is not None and (
+            current.get("signature") != latest or current.get("after") != boundary or not limit
+        ):
+            why = "a worker submitted a result" if current.get("after") != boundary else "a release with another error"
+            self._end_repair_stall(task, self.store.row("batches", {"id": batch_id}), current, now, why)
+            stalls.pop(key, None)
+            self._set_state("repair_stalls", stalls)
+            current = None
+        if not limit:
+            return
+        if current is not None:
+            current["releases"] = run["count"]
+            current["last_at"] = now
+            stalls[key] = current
+            self._set_state("repair_stalls", stalls)
+            return
+        if run["count"] < limit:
+            return
+        batch = self.store.row("batches", {"id": batch_id}) or {"id": batch_id, "version": task["batch_version"]}
+        message = " ".join(str(error or "no error given").split())[:240]
+        current = {
+            "task_id": task["id"],
+            "batch_id": batch_id,
+            "version": task["batch_version"],
+            "kind": task["kind"],
+            "source": "releases",
+            "since": now,
+            "last_at": now,
+            "signature": latest,
+            "after": boundary,
+            "tip": task["tip"],
+            "checkpoints": 0,
+            "releases": run["count"],
+            "reason": reason,
+            "retries": 0,
+            "retry_at": now,
+            "revisions": [],
+            "tools": [],
+            "findings": [f"{reason}: {message}"],
+        }
+        stalls[key] = current
+        self._set_state("repair_stalls", stalls)
+        self._count("repair_stalls")
+        self._record_escalation(
+            "repair-stalled",
+            batch,
+            now,
+            cause=(
+                f"{task['kind']} task {task['id']} was given back {run['count']} times in a row as {reason} "
+                f"with the same error, without a submission"
+            ),
+            detail=(
+                "the task stays offered; the worker fails before it can submit, so a worker fix or an operator "
+                "is needed; one more message when the error changes or the task is settled"
+            ),
+            lines=current["findings"],
+            key=f"repair-stalled:{task['id']}:{latest}:{now}",
+            counted=False,
+            channel="progress-alert",
+            extra={"task_id": task["id"], "tip": task["tip"], "signature": latest, "release_reason": reason},
         )
 
     def _end_repair_stall(
@@ -9173,22 +12639,146 @@ class Controller:
             extra={"task_id": stall["task_id"]},
         )
 
+    def _refresh_unlocated_diagnostics(self, now: float) -> None:
+        """Read the failed run's log again for an open repair task whose findings name no module.
+
+        The findings are parsed once, when the run completes; a log `diagnostics.parse_log` could not
+        read then leaves the task's repair without a module to fix. Once per task and parser revision
+        (`diagnostics.PARSER_REVISION`), at most one run per pass, the run is read again (a verified
+        source CI attempt through its coordinator's `observe`, which reads the log only for a verified
+        failure; any other through `read_run`). When it now yields a finding that names a module, the
+        attempt's and the task's findings are replaced, keeping the task's own context (admission
+        predictions and the like). A failed read is retried after `DIAGNOSTICS_REFRESH_RETRY_SECONDS`,
+        at most `DIAGNOSTICS_REFRESH_TRIES` times."""
+        done = dict(self._state("diagnostics_refreshed", {}) or {})
+        open_tasks = self.store.rows("tasks", {"repository": self.repository, "state": TASK_OPEN, "kind": TASK_REPAIR})
+        open_ids = {str(t["id"]) for t in open_tasks}
+        if set(done) - open_ids:
+            done = {k: v for k, v in done.items() if k in open_ids}
+            self._set_state("diagnostics_refreshed", done)
+        for task in open_tasks:
+            record = done.get(str(task["id"]))
+            record = (
+                record if isinstance(record, dict) and record.get("revision") == diagnostics.PARSER_REVISION else None
+            )
+            if (
+                task["ci_attempt_id"] is None
+                or (
+                    record is not None
+                    and (record.get("read") or record.get("failures", 0) >= DIAGNOSTICS_REFRESH_TRIES)
+                )
+                or (record is not None and now < record.get("retry_at", 0))
+            ):
+                continue
+            stored = loads(task["diagnostics"], [])
+            attempt = self.store.row("ci_attempts", {"id": task["ci_attempt_id"]})
+            if (
+                diagnostics.located(stored)
+                or attempt is None
+                or attempt["outcome"] != OUTCOME_SOURCE_FAILURE
+                or not attempt["run_id"]
+            ):
+                continue
+            try:
+                with self._lock.unlocked():
+                    coordinator = self._candidate_coordinator(attempt_id=attempt["id"])
+                    if coordinator is not None:
+                        observation = coordinator.observe(attempt["id"])
+                        verified = (observation.result or {}).get("classification")
+                        if verified not in ("source_failure", "policy_failure"):
+                            raise RuntimeError("no verified failure result readable now")
+                        run = observation.run
+                    else:
+                        run = self._read_run(attempt["run_id"], with_jobs=True)
+                    if run is not None and not run.diagnostics and coordinator is not None:
+                        raise RuntimeError("the verified failure's log was not readable")
+                    if run is not None and any(d.get("reason") == "log_unavailable" for d in run.diagnostics):
+                        raise RuntimeError("the build job's log was not readable")
+            except Exception as error:  # noqa: BLE001 - context only; the task keeps its findings
+                failures = (record or {}).get("failures", 0) + 1
+                done[str(task["id"])] = {
+                    "revision": diagnostics.PARSER_REVISION,
+                    "failures": failures,
+                    "retry_at": now + DIAGNOSTICS_REFRESH_RETRY_SECONDS,
+                }
+                self._set_state("diagnostics_refreshed", done)
+                self._reasons.append(f"task {task['id']}: run {attempt['run_id']} not read again: {error}")
+                return
+            # A completed read, whatever it found. A rerun of the run (a newer attempt) hides the
+            # original attempt's jobs from this read; that task keeps its findings.
+            done[str(task["id"])] = {"revision": diagnostics.PARSER_REVISION, "read": True}
+            identity = (str(attempt["run_id"]), int(attempt["run_attempt"] or 1))
+            if (
+                run is None
+                or (str(run.run_id), int(run.attempt or 1)) != identity
+                or not diagnostics.located(run.diagnostics)
+            ):
+                self._set_state("diagnostics_refreshed", done)
+                return
+            fresh = [d for d in run.diagnostics if d.get("kind") != "infrastructure"]
+            with self.store.transaction():
+                current = self.store.row("tasks", {"id": task["id"]})
+                observed = self.store.row("ci_attempts", {"id": attempt["id"]})
+                if (
+                    current is None
+                    or current["state"] != TASK_OPEN
+                    or current["ci_attempt_id"] != attempt["id"]
+                    or current["diagnostics"] != task["diagnostics"]
+                    or observed is None
+                    or observed["outcome"] != OUTCOME_SOURCE_FAILURE
+                    or (str(observed["run_id"]), int(observed["run_attempt"] or 1)) != identity
+                    or observed["diagnostics"] != attempt["diagnostics"]
+                ):
+                    self._set_state("diagnostics_refreshed", done)
+                    return
+                self._set_state("diagnostics_refreshed", done)
+                previous = loads(attempt["diagnostics"], [])
+                context = [d for d in stored if d not in previous]
+                self.store.update("ci_attempts", {"id": attempt["id"]}, diagnostics=dumps(fresh))
+                self.store.update("tasks", {"id": task["id"]}, diagnostics=dumps([*fresh, *context]))
+                self.store.journal(
+                    now,
+                    "task-diagnostics-refreshed",
+                    task["batch_id"],
+                    task_id=task["id"],
+                    attempt_id=attempt["id"],
+                    run_id=attempt["run_id"],
+                    findings=len(fresh),
+                    parser_revision=diagnostics.PARSER_REVISION,
+                )
+            self._reasons.append(f"task {task['id']}: findings read again from run {attempt['run_id']}")
+            return
+
     def _settle_repair_stalls(self, now: float) -> None:
         """End the stalls of tasks that are no longer open: adopted, superseded by a new batch version
-        (new members, a new base) or replaced by another task."""
+        (new members, a new base) or replaced by another task. Forget the release runs of such tasks."""
+        runs = dict(self._state("repair_release_runs", {}) or {})
+        if runs:
+            open_ids = {str(t["id"]) for t in self.store.rows("tasks", {"state": TASK_OPEN})}
+            if set(runs) - open_ids:
+                self._set_state("repair_release_runs", {k: v for k, v in runs.items() if k in open_ids})
         stalls = self._repair_stalls()
         if not stalls:
             return
-        disabled = not int(self.setting("repair_stall_checkpoints"))
         with self.store.transaction():
             ended = False
             for key, stall in list(stalls.items()):
+                setting = "repair_stall_releases" if stall.get("source") == "releases" else "repair_stall_checkpoints"
+                disabled = not int(self.setting(setting))
                 task = self.store.row("tasks", {"id": int(key)})
-                if task is not None and task["state"] == TASK_OPEN and not disabled:
+                submitted = (
+                    stall.get("source") == "releases"
+                    and task is not None
+                    and (latest := self.store.row("submissions", {"task_id": task["id"]}, order="id DESC")) is not None
+                    and latest["id"] != stall.get("after")
+                )
+                if task is not None and task["state"] == TASK_OPEN and not disabled and not submitted:
                     continue
                 batch = self.store.row("batches", {"id": stall["batch_id"]})
                 if disabled and task is not None and task["state"] == TASK_OPEN:
                     why = "stalled-repair detection was turned off"
+                elif submitted and task["state"] == TASK_OPEN:
+                    why = "a worker submitted a result"
                 else:
                     why = "the task was " + ((task["resolution"] or task["state"]) if task is not None else "removed")
                 self._end_repair_stall(task, batch, stall, now, why)
@@ -9203,7 +12793,7 @@ class Controller:
         if not int(self.setting("repair_stall_checkpoints")):
             return False
         stall = self._repair_stalls().get(str(task["id"]))
-        if stall is None or now >= stall.get("retry_at", 0):
+        if stall is None or stall.get("source") == "releases" or now >= stall.get("retry_at", 0):
             return False
         return not (worker_revision and worker_revision not in stall.get("revisions", []))
 
@@ -9256,7 +12846,10 @@ class Controller:
                         f"(since {repair_stall.clock(state['since'])}), at stage {stage}"
                     ),
                     detail=(
-                        f"repair task {stall['task_id']} is stalled: {stall['checkpoints']} identical checkpoints at "
+                        f"repair task {stall['task_id']} is stalled: given back {stall['releases']} times in a row as "
+                        f"{stall['reason']} with the same error ({stall['findings'][0]})"
+                        if stall and stall.get("source") == "releases"
+                        else f"repair task {stall['task_id']} is stalled: {stall['checkpoints']} identical checkpoints at "
                         f"{stall['tip'][:12]}; next claim at {repair_stall.clock(stall['retry_at'])}"
                         if stall
                         else "nothing was changed; one more message when the head moves again"
@@ -9265,7 +12858,6 @@ class Controller:
                     key=f"head-no-progress:{head['id']}:{state['since']}",
                     counted=False,
                     channel="progress-alert",
-                    extra={"conclusion": (stall or {}).get("conclusion") or ""},
                 )
             return
         with self.store.transaction():
@@ -9290,6 +12882,830 @@ class Controller:
         if state or head is not None:
             self._set_state("head_progress", None if head is None else {"fingerprint": fingerprint, "since": now})
 
+    # --- ejecting a stalled head (docs/queue/escalation.md) ----------------------------------------
+
+    def _stalled_head(self, head: dict[str, Any] | None, now: float) -> dict[str, Any] | None:
+        """The evidence that head `head` is stalled past the ejection thresholds, or None.
+
+        An emergency head is always considered, an ordinary one while `stalled_head_eject_ordinary`;
+        only its open `repair` or `rebase_conflict` task counts. Its counted events are the claims of
+        that task made after the claim of its last adopted result or checkpoint (else since the task was
+        created) that were given back, except as `STALLED_HEAD_UNCOUNTED`, or that submitted a result
+        the queue rejected; one per claim. It is stalled when they number
+        `stalled_head_eject_releases`, or when `stalled_head_eject_seconds` have passed since that point
+        with at least `STALLED_HEAD_MIN_RELEASES` of them. An adopted result or a checkpoint starts
+        again. `crashes` counts the events that were not the agent's judgement (`STALLED_HEAD_CRASH`,
+        `STALLED_HEAD_STALE_REJECTIONS`)."""
+        if head is None or head["state"] != BATCH_HEAD:
+            return None
+        if head["urgent"] != URGENT_EMERGENCY and not self.setting("stalled_head_eject_ordinary"):
+            return None
+        limit = int(self.setting("stalled_head_eject_releases"))
+        seconds = int(self.setting("stalled_head_eject_seconds"))
+        if not limit and not seconds:
+            return None
+        task = self._open_task(head)
+        if task is None or task["kind"] not in (TASK_REPAIR, TASK_REBASE_CONFLICT):
+            return None
+        if self._prediction_task(task):
+            # A speculative repair alongside the head's own staging run: staging still decides.
+            return None
+        # Evidence against an earlier `main` is replaced once the head is rebased (`_reconcile_head`).
+        target = task["onto"] if task["kind"] == TASK_REBASE_CONFLICT else head["base"]
+        if self._canonical and target != self._canonical:
+            return None
+        submissions = self.store.rows("submissions", {"task_id": task["id"]}, order="id")
+        progress = [s for s in submissions if s["accepted"] or s["reason"] == REPAIR_CHECKPOINT]
+        last = progress[-1] if progress else None
+        since = max(task["created_at"], last["created_at"]) if last is not None else task["created_at"]
+        converted = [d for d in loads(task["diagnostics"], []) if d.get("was_proactive")]
+        if converted:
+            # A speculative task that staging's failure turned into the repair: its claims before that
+            # conversion were speculation, not the repair of a known failure. (A task converted before
+            # `converted_at` was recorded falls back to its run's completion.)
+            attempt = self._current_attempt(head)
+            cutoffs = [d["converted_at"] for d in converted if isinstance(d.get("converted_at"), (int, float))]
+            if not cutoffs and attempt is not None and attempt["run_completed_at"]:
+                cutoffs = [attempt["run_completed_at"]]
+            since = max([since, *cutoffs])
+        after = (last["claim_id"] or 0) if last is not None else 0
+        rejected: dict[int, list[dict[str, Any]]] = {}
+        for submission in submissions:
+            if last is None or submission["id"] > last["id"]:
+                if not submission["accepted"] and submission["reason"] != REPAIR_CHECKPOINT:
+                    rejected.setdefault(submission["claim_id"] or 0, []).append(submission)
+        errors = {
+            entry["at"]: str(entry["detail"].get("error") or "")
+            for entry in self.store.journal_entries("released", head["id"])
+            if entry["detail"].get("task_id") == task["id"]
+        }
+        events = []
+        for claim in self.store.rows("claims", {"batch_id": head["id"], "task_id": task["id"]}, order="id"):
+            if claim["id"] <= after or claim["created_at"] < since:
+                continue
+            results = rejected.get(claim["id"], [])
+            released = claim["released_at"] is not None and claim["release_reason"] not in STALLED_HEAD_UNCOUNTED
+            if not results and not released:
+                continue
+            error = errors.get(claim["released_at"], "") if claim["released_at"] is not None else ""
+            # A claim that submitted is judged by its results, unless it was then given back explicitly as
+            # something other than the agent's judgement (a worker crash after a retried submission). A
+            # lease that expired after the worker gave up on a rejected result, or a claim still open,
+            # says nothing more.
+            if results:
+                after_results = claim["released_at"] is not None and claim["release_reason"] not in (
+                    "expired",
+                    "submitted",
+                    *STALLED_HEAD_UNCOUNTED,
+                )
+                crash = any(s["reason"] in STALLED_HEAD_STALE_REJECTIONS for s in results) or (
+                    after_results
+                    and (claim["release_reason"] != STALLED_HEAD_JUDGEMENT or bool(STALLED_HEAD_CRASH.search(error)))
+                )
+            else:
+                crash = claim["release_reason"] != STALLED_HEAD_JUDGEMENT or bool(STALLED_HEAD_CRASH.search(error))
+            label = f"rejected {results[-1]['reason']}" if results else claim["release_reason"] or "released"
+            events.append({"label": label, "crash": crash, "error": error})
+        count = len(events)
+        if limit and count >= limit:
+            rule = f"given back or rejected {count} times without an accepted result"
+        elif seconds and now - since >= seconds and count >= STALLED_HEAD_MIN_RELEASES:
+            rule = f"no accepted result for {repair_stall.duration(now - since)}, given back or rejected {count} times"
+        else:
+            return None
+        crashes = [event for event in events if event["crash"]]
+        return {
+            "task": task,
+            "since": since,
+            "releases": count,
+            "reasons": list(dict.fromkeys(event["label"] for event in events))[:5],
+            "rule": rule,
+            "crashes": len(crashes),
+            "crash_lines": [
+                f"{event['label']}: {' '.join(event['error'].split())[:160]}".rstrip(": ") for event in crashes[-3:]
+            ],
+        }
+
+    def _stalled_head_plan(self, head: dict[str, Any], found: dict[str, Any]) -> dict[str, Any]:
+        """What ejecting stalled head `head` does (`mode`):
+
+        - `emergency`: an emergency head ends and its PR's approval is withdrawn (`withdraw`), unless a
+          release of the stall was a crash or infrastructure release (`STALLED_HEAD_CRASH`): then the
+          approval stands.
+        - `member`: the one member the stalled task's findings name (`_stalled_member`) is pulled, as
+          `gerat eject` would pull it; only when every counted release was the agent's judgement.
+        - `requeue`: no one member explains the stall, or a release of it was a crash or infrastructure
+          release; the batch ends and every member waits again.
+        - `report`: as `requeue`, but a member of the head was already requeued that way
+          (`state:stalled_head_requeued`), so the head stays and the operator is told once: the queue
+          never requeues the same PR twice on a stall it cannot attribute."""
+        crashed = (
+            f"{found['crashes']} of the {found['releases']} events of the stall were worker crashes or "
+            "infrastructure, "
+            "not the agent's judgement"
+            if found["crashes"]
+            else None
+        )
+        if head["urgent"] == URGENT_EMERGENCY:
+            # A crash loop ends the emergency batch as `gerat emergency-` would but withdraws no approval.
+            return {"mode": "emergency", "withdraw": not crashed, "why": crashed or ""}
+        if crashed:
+            member, why = None, crashed
+        else:
+            member, why = self._stalled_member(head, found["task"])
+        if member is not None:
+            return {"mode": "member", "member": member, "why": why}
+        requeued = self._requeued_inputs()
+        again = sorted(
+            m["input_id"] for m in self._members(head["id"]) if not m["withdrawn"] and m["input_id"] in requeued
+        )
+        if again:
+            batches = sorted({requeued[i] for i in again})
+            return {"mode": "report", "why": why, "batches": batches, "again": again}
+        return {"mode": "requeue", "why": why}
+
+    def _requeued_inputs(self) -> dict[int, int]:
+        """Input id to the batch whose unattributed stall requeued it (`state:stalled_head_requeued`),
+        for every input requeued that way that is still live. Each requeue adds its inputs; none
+        replaces another's."""
+        state = self._state("stalled_head_requeued") or {}
+        inputs = state.get("inputs")
+        if not isinstance(inputs, dict):
+            # The first form of the record held one batch's inputs.
+            inputs = {str(i): state.get("batch_id") for i in state.get("input_ids") or []}
+        return {int(i): b for i, b in inputs.items()}
+
+    def _remember_requeued(self, batch_id: int, input_ids: list[int]) -> None:
+        """Add a requeue's inputs to `state:stalled_head_requeued`, dropping inputs that are no longer
+        live. Inside the caller's transaction."""
+        inputs = {**self._requeued_inputs(), **{int(i): batch_id for i in input_ids}}
+        live = {
+            i: b
+            for i, b in inputs.items()
+            if (row := self.store.row("inputs", {"id": i})) is not None
+            and row["state"] in (INPUT_WAITING, INPUT_RESERVED, INPUT_INSERTED)
+        }
+        self._set_state("stalled_head_requeued", {"inputs": {str(i): b for i, b in sorted(live.items())}})
+
+    def _stalled_member(self, head: dict[str, Any], task: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        """The one member of head `head` that the findings of its stalled task name, with how; else None
+        and why not. The findings are those of the task's latest checkpoint, else the task's own
+        diagnostics (the CI findings or the rebase conflict it was created for). Every finding that
+        says what failed must name the same single member: a rebase conflict and a review-size policy
+        rejection name it by PR, any other finding by its module, which names the member when that
+        member's commit is the only one in the batch that changes the module's file. An
+        infrastructure finding, an unlocated one, or one whose file several members (or none) change
+        names no member."""
+        checkpoint = self.store.row(
+            "submissions", {"task_id": task["id"], "reason": REPAIR_CHECKPOINT}, order="id DESC"
+        )
+        findings = repair_stall.notes_of(checkpoint["worker_notes"]).get("repair_checkpoint") if checkpoint else None
+        where = "its latest checkpoint" if findings else "its diagnostics"
+        # A checkpoint's chain may rewrite the members' commits, so a file it changes says nothing about
+        # which of the head's commits changed it; only a finding that names its PR is attributed then.
+        rewritten = bool(findings) and checkpoint is not None and checkpoint["tip"] != head["tip"]
+        # The worker sends at most `CHECKPOINT_FINDINGS` findings: a full list may hide others.
+        truncated = isinstance(findings, list) and len(findings) >= CHECKPOINT_FINDINGS
+        limit = CHECKPOINT_FINDINGS
+        if not isinstance(findings, list) or not findings:
+            findings = loads(task["diagnostics"], [])
+            # A log parse stops at `diagnostics.MAX_FINDINGS` located findings: a full list may hide others.
+            limit = diagnostics.MAX_FINDINGS
+            truncated = isinstance(findings, list) and len(findings) >= limit
+        failures = [f for f in findings if isinstance(f, dict) and f.get("kind") in STALLED_HEAD_FAILURES]
+        if not failures:
+            return None, f"{where} name no failure"
+        if truncated:
+            return None, f"{where} may hold more than its {limit} findings"
+        members = [m for m in self._members(head["id"]) if not m["withdrawn"]]
+        paths: dict[str, frozenset[str]] | None = None
+        named: dict[int, dict[str, Any]] = {}
+        for finding in failures:
+            kind = finding["kind"]
+            module = str(finding.get("module") or "")
+            if kind == "infrastructure":
+                return None, f"{where} include an infrastructure failure"
+            if kind == "conflict":
+                if task["kind"] == TASK_REBASE_CONFLICT and self._canonical and task["onto"] != self._canonical:
+                    return None, "the rebase conflict was against an earlier `main`"
+                hits = [m for m in members if m["source_pr"] == finding.get("source_pr")]
+                label = f"the rebase conflict at {finding.get('source_pr')}"
+                if hits and hits[0]["id"] != members[-1]["id"]:
+                    # The task records the first conflict; once that is resolved, a later member may be
+                    # the one still conflicting. Only the last member in the chain has no later one.
+                    return None, f"{label} in {where} is not the last member's"
+            elif kind == "policy":
+                # The number alone is ambiguous across forges: only a GitHub rejection names a member, the
+                # GitHub member with that number and the same accepted head (a Forgejo one names none).
+                number = finding.get("source_pr")
+                github = not str(finding.get("source_forge") or "").startswith("forgejo")
+                hits = [
+                    m
+                    for m in members
+                    if github
+                    and type(number) is int
+                    and m["source_pr"] == self._source_pr(number)
+                    and finding.get("member_head")
+                    and m["accepted_head"] == finding.get("member_head")
+                ]
+                label = f"the review-size rejection of #{finding.get('source_pr')}"
+            elif rewritten:
+                return None, f"{kind} `{module or 'unlocated'}` in {where} is on a rewritten chain"
+            else:
+                if paths is None:
+                    shas = [m["commit_sha"] for m in members]
+                    if not all(shas):
+                        return None, "a member's commit is not known"
+                    try:
+                        paths = chain.commit_paths(self.clone, shas)
+                    except (chain.ChainError, subprocess.SubprocessError, OSError):
+                        return None, "the members' changed files could not be read"
+                path = module if module.endswith(".lean") else diagnostics.path_of(module)
+                hits = [m for m in members if path in paths.get(m["commit_sha"], frozenset())]
+                label = f"{kind} `{module or 'unlocated'}`"
+            if len(hits) != 1:
+                return None, f"{label} in {where} names {len(hits)} members"
+            named[hits[0]["id"]] = hits[0]
+        if len(named) != 1:
+            return None, f"the failures in {where} name {len(named)} members"
+        [member] = named.values()
+        return member, f"every failure in {where} names it ({len(failures)} findings)"
+
+    def _stalled_head_holds(self, task: dict[str, Any], batch: dict[str, Any], now: float) -> bool:
+        """A stalled head's task is not offered again: the next pass ejects the head once no claim of it
+        remains (`_eject_stalled_head`). A head only reported (`report`) keeps being repaired."""
+        if batch["state"] != BATCH_HEAD:
+            return False
+        found = self._stalled_head(batch, now)
+        if found is None or found["task"]["id"] != task["id"]:
+            return False
+        return self._stalled_head_plan(batch, found)["mode"] != "report"
+
+    def _kept_refs(self, head: dict[str, Any], task: dict[str, Any] | None) -> list[str]:
+        """The refs that keep a head's work after it is ejected: its batch ref and the latest retained
+        submissions of its open task, which the queue never deletes."""
+        kept = [f"{self.batch_ref(head['id'], head['version'])} at {head['tip']}"]
+        if task is not None:
+            retained = [
+                f"{submission['retained_ref']} at {submission['tip']}"
+                for submission in self.store.rows("submissions", {"task_id": task["id"]}, order="id DESC")
+                if submission["retained_ref"]
+            ]
+            kept += list(dict.fromkeys(retained))[:4]
+        return kept
+
+    def _eject_stalled_head(self, now: float) -> None:
+        """Take a stalled head out of the queue (docs/queue/escalation.md, "Ejecting a stalled emergency
+        head" and "Pulling a stalled ordinary head").
+
+        The queue otherwise repairs a failing head however long that takes; a repair that only gives
+        the task back holds every PR behind it. Batch 1585 (TauCeti#54880) held the head for 26 hours on
+        8 and 9 Dec 2026 while its repair task 2165 was given back about 48 times without a submission.
+
+        An emergency head is ended and its PR's approval withdrawn, as `gerat emergency-` and `gerat r-`
+        would. An ordinary head is ended with its members waiting again, and the one member its stalled
+        task names is withdrawn as `gerat eject` would; when no one member is named, none is withdrawn
+        and the operator is told (`_stalled_head_plan`).
+
+        Waits while a claim of the head is live (the task is no longer offered meanwhile) and while the
+        head is about to land. The ejection is recorded first (`state:stalled_head_eject`), so a crash
+        part-way is finished by the next pass, before that pass places any waiting PR."""
+        if self._resume_stalled_head_eject(now):
+            return
+        head = self._head()
+        found = self._stalled_head(head, now)
+        if found is None:
+            return
+        assert head is not None
+        task = found["task"]
+        plan = self._stalled_head_plan(head, found)
+        if plan["mode"] == "report":
+            self._report_stalled_head(head, found, plan, now)
+            return
+        if self._stalled_head_waits(head, found):
+            return
+        if self._stalled_head_landing(head):
+            return
+        if plan["mode"] == "emergency":
+            input_id = self._emergency_input(head)
+        elif plan["mode"] == "member":
+            input_id = plan["member"]["input_id"]
+        else:
+            input_id = None
+        row = self.store.row("inputs", {"id": input_id}) if input_id is not None else None
+        record = {
+            "mode": plan["mode"],
+            "batch_id": head["id"],
+            "version": head["version"],
+            "task_id": task["id"],
+            "kind": task["kind"],
+            "input_id": input_id,
+            "since": found["since"],
+            "releases": found["releases"],
+            "reasons": found["reasons"],
+            "rule": found["rule"],
+            "kept": self._kept_refs(head, task),
+            "at": now,
+        }
+        if plan["mode"] == "emergency":
+            record.update(withdraw=plan["withdraw"], attribution=plan["why"], crash_lines=found["crash_lines"])
+        else:
+            record.update(
+                actor=STALLED_HEAD_ACTOR,
+                attribution=plan["why"],
+                crash_lines=found["crash_lines"],
+                input_ids=[m["input_id"] for m in self._members(head["id"]) if not m["withdrawn"]],
+            )
+        with self.store.transaction():
+            self._set_state("stalled_head_eject", record)
+            self.store.journal(
+                now,
+                "stalled-head-eject",
+                head["id"],
+                number=row["number"] if row is not None else None,
+                task_kind=task["kind"],
+                **{k: v for k, v in record.items() if k not in ("batch_id", "at", "kind", "input_ids")},
+            )
+        self._finish_stalled_head_eject(record, now)
+
+    def _stalled_head_waits(self, head: dict[str, Any], found: dict[str, Any]) -> bool:
+        """Not yet: a push to `main` arrived since it was last read (the evidence may be about a base
+        that is no longer current), or a claim of the head is not yet released, live or past its lease
+        (an expired one is released, as `expired`, a counted crash, by the next pass's `_expire_claims`,
+        so the evidence is complete before acting)."""
+        if self._state("canonical_stale"):
+            self._reasons.append(f"head {head['id']} is stalled ({found['rule']}); waiting to read main")
+            return True
+        if self.store.rows("claims", {"batch_id": head["id"], "released_at": None}):
+            self._reasons.append(f"head {head['id']} is stalled ({found['rule']}); ejected once its claims end")
+            return True
+        return False
+
+    def _resume_stalled_head_eject(self, now: float) -> bool:
+        """Finish an ejection a pass cut short; True when there was one."""
+        pending = self._state("stalled_head_eject")
+        if pending:
+            self._finish_stalled_head_eject(pending, now)
+        return bool(pending)
+
+    def _promotion_key(self, head: dict[str, Any], attempt: dict[str, Any], source_ci: bool) -> str:
+        """The outbox key `_promote` uses for promoting `head` on `attempt`'s pass."""
+        key = f"promote:{head['id']}:{head['version']}:{head['tip']}"
+        generation = self.store.get_setting("mixed:primary_generation", 0)
+        if generation or self.mixed is not None and self.mixed.mode == "admit":
+            key += f":primary:{generation}"
+        if source_ci:
+            generation = self.store.get_setting(f"source-ci:promotion-generation:{attempt['id']}", 0)
+            key += f":source:{attempt['id']}:{generation}"
+        return key
+
+    def _stalled_head_landing(self, head: dict[str, Any]) -> bool:
+        """The head is about to land: a promotion of its current revision is pending, or its current
+        attempt passed for exactly its tip on a base that is still the canonical branch and the
+        promotion `_promote` would send for that pass has not been refused. A pass whose promotion was
+        refused because `main` moved (`parent-changed`, then a rebase conflict at the same version) can
+        never land; a promotion left pending for an earlier version or tip lands nothing now."""
+        promoting = self.store.query(
+            "SELECT 1 FROM outbox WHERE kind='promote' AND state='pending' AND key LIKE ? LIMIT 1",
+            (f"promote:{head['id']}:{head['version']}:{head['tip']}%",),
+        )
+        if promoting:
+            return True
+        attempt = self._current_attempt(head)
+        if not (
+            attempt is not None
+            and attempt["outcome"] == OUTCOME_PASS
+            and (attempt["head_sha"], attempt["base_sha"]) == (head["tip"], head["base"])
+            and (not self._canonical or head["base"] == self._canonical)
+        ):
+            return False
+        source_ci = self._candidate_coordinator(attempt_id=attempt["id"]) is not None
+        settled = self.store.row("outbox", {"key": self._promotion_key(head, attempt, source_ci)})
+        # The promotion of this exact pass was sent and refused; it is never queued again.
+        return settled is None or settled["state"] == "pending"
+
+    def _report_stalled_head(
+        self, head: dict[str, Any], found: dict[str, Any], plan: dict[str, Any], now: float
+    ) -> None:
+        """Tell the operator once that a stalled ordinary head no one member explains is left in place,
+        because some of its members were already requeued by such a stall; its repair goes on."""
+        key = f"{head['id']}:{found['task']['id']}"
+        if self._state("stalled_head_reported") == key:
+            return
+        numbers = [
+            self._source_pr(m["number"]) for m in self._members(head["id"]) if m["input_id"] in set(plan["again"])
+        ]
+        with self.store.transaction():
+            self._record_escalation(
+                "stalled-head-not-requeued",
+                head,
+                now,
+                cause=(
+                    f"ordinary head batch {head['id']}: {found['task']['kind']} task {found['task']['id']} "
+                    f"{found['rule']}; {plan['why']}"
+                ),
+                detail=(
+                    f"not requeued: {len(numbers)} of its members were already requeued by the stall of batch "
+                    f"{', '.join(str(b) for b in plan['batches'])}, and a stall no one member explains requeues a PR only "
+                    "once; the repair goes on; `gerat eject` on the blocking PR pulls it"
+                ),
+                lines=numbers,
+                key=f"stalled-head-not-requeued:{key}",
+                extra={"task_id": found["task"]["id"]},
+            )
+            self._set_state("stalled_head_reported", key)
+
+    def _finish_stalled_head_eject(self, pending: dict[str, Any], now: float) -> dict[str, Any]:
+        """The recorded ejection's steps, each a no-op once done."""
+        batch = self.store.row("batches", {"id": pending["batch_id"]})
+        if self._stalled_head_eject_overtaken(pending, batch, now):
+            return {"ejected": False, "reason": "overtaken", "batch_id": pending["batch_id"]}
+        live = batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD)
+        if live and pending.get("actor", STALLED_HEAD_ACTOR) == STALLED_HEAD_ACTOR:
+            assert batch is not None
+            refreshed = self._refresh_stalled_head_eject(pending, batch, now)
+            if refreshed is None:
+                return {"ejected": False, "reason": "waiting", "batch_id": pending["batch_id"]}
+            pending = refreshed
+        if pending.get("mode", "emergency") != "emergency":
+            return self._finish_head_pull(pending, now)
+        if live and batch is not None and batch["urgent"] == URGENT_EMERGENCY:
+            self._end_emergency(batch, "stalled", now, actor=STALLED_HEAD_ACTOR)
+        row = self.store.row("inputs", {"id": pending["input_id"]}) if pending.get("input_id") is not None else None
+        if pending.get("withdraw", True):
+            withdrawal, outcome = self._withdraw_ejected(row, STALLED_HEAD_ACTOR)
+        else:
+            withdrawal = {"withdrawn": False, "reason": "crash-loop"}
+            # A record written before `attribution` existed (#1245) has only the counts.
+            because = pending.get("attribution") or (
+                f"{pending.get('crashes', 'some')} of the {pending.get('releases')} events of the stall were "
+                "worker crashes or infrastructure, not the agent's judgement"
+            )
+            outcome = (
+                f"its approval stands, because {because}; it waits again as an ordinary PR, "
+                "and `gerat emergency` brings it back to the emergency lane"
+            )
+        head = batch or {"id": pending["batch_id"], "version": pending["version"]}
+        with self.store.transaction():
+            self._record_escalation(
+                "stalled-head-ejected",
+                head,
+                now,
+                cause=(
+                    f"emergency head batch {pending['batch_id']}: {pending['kind']} task {pending['task_id']} "
+                    f"{pending['rule']} (since {repair_stall.clock(pending['since'])}; releases: "
+                    f"{', '.join(pending['reasons']) or 'none'})"
+                ),
+                detail=(
+                    f"ended the emergency batch as `gerat emergency-` would; for PR {self._stalled_head_pr(row)}, "
+                    f"{outcome}; the repair work is kept in the refs below"
+                ),
+                lines=[*pending["kept"][:1], *pending.get("crash_lines", []), *pending["kept"][1:]],
+                key=f"stalled-head-ejected:{pending['batch_id']}:{pending['task_id']}",
+                extra={"task_id": pending["task_id"], "withdrawal": withdrawal.get("reason"), "kept": pending["kept"]},
+            )
+            self._count("stalled_head_ejections")
+            self._comment_ejected(
+                row,
+                pending,
+                f"The queue took this PR out of the emergency lane: its batch {pending['batch_id']} was the head "
+                f"and its {pending['kind'].replace('_', ' ')} task {pending['task_id']} was {pending['rule']}, "
+                "which held every PR behind it.",
+                outcome,
+            )
+            self._set_state("stalled_head_eject", None)
+        self._reasons.append(f"ejected stalled emergency head {pending['batch_id']} ({pending['rule']})")
+        return {"ejected": True, "batch_id": pending["batch_id"], "kept": pending["kept"]}
+
+    def _refresh_stalled_head_eject(
+        self, pending: dict[str, Any], batch: dict[str, Any], now: float
+    ) -> dict[str, Any] | None:
+        """An automatic ejection not yet begun (its batch still live) acts on the evidence as it is now,
+        as a fresh ejection would: None while it must wait (`_stalled_head_waits`), and otherwise the
+        record with the current counts and plan, saved when they changed. A plan that no longer pulls
+        the recorded member, or that only reports, replaces it; a report closes the record."""
+        found = self._stalled_head(batch, now)
+        assert found is not None  # `_stalled_head_eject_overtaken` closed the record otherwise
+        if self._stalled_head_waits(batch, found):
+            return None
+        plan = self._stalled_head_plan(batch, found)
+        if plan["mode"] == "report":
+            with self.store.transaction():
+                self.store.journal(
+                    now,
+                    "stalled-head-eject-abandoned",
+                    pending["batch_id"],
+                    reason="reported",
+                    version=pending["version"],
+                )
+                self._set_state("stalled_head_eject", None)
+            self._report_stalled_head(batch, found, plan, now)
+            return None
+        refreshed = {
+            **pending,
+            "mode": plan["mode"],
+            "since": found["since"],
+            "releases": found["releases"],
+            "reasons": found["reasons"],
+            "rule": found["rule"],
+            "attribution": plan["why"],
+            "crash_lines": found["crash_lines"],
+        }
+        if plan["mode"] == "emergency":
+            refreshed["withdraw"] = plan["withdraw"]
+        elif plan["mode"] == "member":
+            refreshed["input_id"] = plan["member"]["input_id"]
+        else:
+            refreshed["input_id"] = None
+        if refreshed != pending:
+            self._set_state("stalled_head_eject", refreshed)
+        return refreshed
+
+    def _withdraw_ejected(self, row: dict[str, Any] | None, actor: str) -> tuple[dict[str, Any], str]:
+        """Withdraw an ejected PR's approval as `r-` would; the withdrawal and a sentence saying how it went."""
+        withdrawal: dict[str, Any] = {"withdrawn": False, "reason": "no-input"}
+        if row is not None:
+            number = row["number"]
+            try:
+                if isinstance(number, SourceNumber):
+                    if self.mixed is None or number.source.repository.key != self.mixed.profile.forgejo.repository.key:
+                        # The Forgejo source is no longer configured: nothing here may act on its PR.
+                        raise ControllerError("forgejo-inert", "the PR's Forgejo source is not configured")
+                    repo = self.mixed.profile.forgejo.repository.key
+                else:
+                    repo = self.repository
+                current = self._input_for(self._source_number(repo, number))
+                if current is None or current["id"] != row["id"]:
+                    # A newer approval since the ejection was recorded (after a pass cut short): it stands.
+                    withdrawal = {"withdrawn": False, "reason": "newer-approval"}
+                else:
+                    withdrawal = self._withdraw(repo, number, "unapproved", actor, remove_member=True)
+            except ControllerError as error:
+                # A Forgejo PR while native admission is off or its source is gone: reported, never
+                # retried every pass.
+                withdrawal = {"withdrawn": False, "reason": error.code}
+            if withdrawal.get("withdrawn") or (
+                withdrawal.get("reason") == "not-waiting"
+                and row["state"] == INPUT_CANCELLED
+                and row["reason"] == "unapproved"
+            ):
+                # Also when a pass cut short withdrew it before queueing the label removal (idempotent).
+                self._remove_membership_label(row)
+        if withdrawal.get("withdrawn") or (
+            # Withdrawn by this ejection in a pass cut short before its record.
+            row is not None and row["state"] == INPUT_CANCELLED and row["reason"] == "unapproved"
+        ):
+            outcome = "its approval was withdrawn as `r-` would; a new `r+` brings it back"
+        elif withdrawal.get("reason") == "not-waiting":
+            outcome = "it was no longer approved"
+        elif withdrawal.get("reason") == "newer-approval":
+            outcome = "it was approved again since, and that approval stands"
+        else:
+            outcome = f"its approval could not be withdrawn ({withdrawal.get('why') or withdrawal.get('reason')})"
+        return withdrawal, outcome
+
+    def _comment_ejected(self, row: dict[str, Any] | None, pending: dict[str, Any], opening: str, outcome: str) -> None:
+        """One comment on the ejected PR naming the refs that keep its repair work. Inside the caller's
+        transaction."""
+        if row is None or not self.setting("publication_enabled"):
+            return
+        marker = (
+            f"<!-- {COMMENT_MARKER} stalled-head-ejected:{self._source_pr(row['number'])}:{pending['batch_id']} -->"
+        )
+        body = "\n".join(
+            [
+                opening,
+                "",
+                f"For this PR, {outcome}. The repair work so far is kept in these refs:",
+                "",
+                *(f"- `{line}`" for line in pending["kept"]),
+            ]
+        )
+        self._enqueue(
+            "comment",
+            f"stalled-head-ejected:{row['id']}:{pending['batch_id']}",
+            {"number": row["number"], "body": body + "\n\n" + marker, "marker": marker},
+        )
+
+    def _finish_head_pull(self, pending: dict[str, Any], now: float) -> dict[str, Any]:
+        """End ordinary head `pending['batch_id']` and withdraw the pulled PR, for `gerat eject`
+        (`eject_from_head`) and the stalled-head rule (`mode` `member` or `requeue`). Each step is a
+        no-op once done: the batch is removed with every member waiting again at its original age, its
+        approval kept (`_dissolve_batch`), and a cancel intent written for its runs, in one
+        transaction; then the pulled PR (`member` only) is withdrawn as `r-` would withdraw it; then the
+        record is closed with a journal entry, and for the automatic rule one escalation and, for a
+        pulled PR, one comment on it."""
+        batch = self.store.row("batches", {"id": pending["batch_id"]})
+        automatic = pending["actor"] == STALLED_HEAD_ACTOR
+        dissolved = batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD)
+        if dissolved:
+            with self.store.transaction():
+                self._dissolve_batch(batch, "head-ejected", pending["actor"], now)
+                self._write_cancel_intents(batch, "head pulled", now)
+        head = batch or {"id": pending["batch_id"], "version": pending["version"]}
+        others = [i for i in pending.get("input_ids") or [] if i != pending.get("input_id")]
+        row = None
+        withdrawal: dict[str, Any] = {}
+        outcome = ""
+        # Everything below is recorded before the cancellation's GitHub I/O, which can free the controller
+        # lock: the pulled PR is never placed again, nor the record finished twice, in between.
+        if pending["mode"] == "member":
+            row = self.store.row("inputs", {"id": pending["input_id"]})
+            withdrawal, outcome = self._withdraw_ejected(row, pending["actor"])
+        pr = self._stalled_head_pr(row)
+        with self.store.transaction():
+            self.store.journal(
+                now,
+                "head-pulled",
+                pending["batch_id"],
+                number=row["number"] if row is not None else None,
+                actor=pending["actor"],
+                mode=pending["mode"],
+                returned=len(others),
+                withdrawal=withdrawal.get("reason"),
+                kept=pending["kept"],
+            )
+            if automatic:
+                cause = (
+                    f"ordinary head batch {pending['batch_id']}: {pending['kind']} task {pending['task_id']} "
+                    f"{pending['rule']} (since {repair_stall.clock(pending['since'])}; releases: "
+                    f"{', '.join(pending['reasons']) or 'none'})"
+                )
+                if pending["mode"] == "member":
+                    self._record_escalation(
+                        "stalled-head-member-pulled",
+                        head,
+                        now,
+                        cause=cause,
+                        detail=(
+                            f"pulled PR {pr} as `gerat eject` would: {pending['attribution']}; {outcome}; the "
+                            f"batch ended and its {len(others)} other members wait again with their approvals; "
+                            "the repair work is kept in the refs below"
+                        ),
+                        lines=pending["kept"],
+                        key=f"stalled-head-member-pulled:{pending['batch_id']}:{pending['task_id']}",
+                        extra={"task_id": pending["task_id"], "pulled": pr, "kept": pending["kept"]},
+                    )
+                    self._comment_ejected(
+                        row,
+                        pending,
+                        f"The queue pulled this PR out of head batch {pending['batch_id']}: its "
+                        f"{pending['kind'].replace('_', ' ')} task {pending['task_id']} was {pending['rule']}, "
+                        f"which held every PR behind it, and {pending['attribution']}. The batch's other "
+                        "members wait again with their approvals.",
+                        outcome,
+                    )
+                else:
+                    self._record_escalation(
+                        "stalled-head-requeued",
+                        head,
+                        now,
+                        cause=cause,
+                        detail=(
+                            f"no one member explains the stall ({pending['attribution']}): ended the batch; all "
+                            f"{len(others)} members wait again with their approvals and none was withdrawn; if a "
+                            "stall no one member explains comes back with any of them, the head is left in place "
+                            "and reported; `gerat eject` on the blocking PR pulls it; the repair work is kept in "
+                            "the refs below"
+                        ),
+                        lines=[*pending["kept"][:1], *pending.get("crash_lines", []), *pending["kept"][1:]],
+                        key=f"stalled-head-requeued:{pending['batch_id']}:{pending['task_id']}",
+                        extra={"task_id": pending["task_id"], "kept": pending["kept"]},
+                    )
+                    self._remember_requeued(pending["batch_id"], pending.get("input_ids") or [])
+                self._count("stalled_head_ejections")
+            else:
+                self._count("head_pulls")
+            self._set_state("stalled_head_eject", None)
+        if dissolved:
+            self._settle_cancel_intents(now)
+        self._reasons.append(f"pulled head {pending['batch_id']} ({pending['mode']}, {pending['rule']})")
+        self._wake.set()
+        return {
+            "ejected": True,
+            "batch_id": pending["batch_id"],
+            "returned": len(others),
+            "kept": pending["kept"],
+            "withdrawn": withdrawal.get("withdrawn"),
+        }
+
+    def eject_from_head(self, repo: str, pr: int, actor: str = "") -> dict[str, Any]:
+        """`gerat eject` from a repository admin (`commands.run_comment`): pull PR `pr` out of the
+        ordinary head it blocks. The head batch ends with its other members waiting again at their
+        original age with their approvals kept, the PR's approval is withdrawn as `r-` would, and the
+        refs keeping the repair work are returned for the reply (`_finish_head_pull`). A live claim of
+        the head is released. Refused (`reason`) when the PR is not a member of the head (`not-head`),
+        the head is an emergency batch (`emergency`), the head is about to land (`landing`) or an
+        ejection is still being finished (`busy`)."""
+        with self._lock:
+            self._check_repo(repo)
+            number = self._source_number(repo, pr)
+            now = self.clock()
+
+            def refused(reason: str) -> dict[str, Any]:
+                self.store.journal(now, "head-pull-refused", number=number, actor=actor, reason=reason)
+                return {"ejected": False, "reason": reason}
+
+            if self._state("stalled_head_eject"):
+                return refused("busy")
+            current = self._input_for(number)
+            head = self._head()
+            if head is None or current is None or current["state"] != INPUT_INSERTED:
+                return refused("not-head")
+            member = next(
+                (m for m in self._members(head["id"]) if m["input_id"] == current["id"] and not m["withdrawn"]),
+                None,
+            )
+            if member is None:
+                return refused("not-head")
+            if head["urgent"] == URGENT_EMERGENCY:
+                return refused("emergency")
+            if self._stalled_head_landing(head) or self._recording_landing == head["id"] or self._tip_on_main(head):
+                return refused("landing")
+            task = self._open_task(head)
+            record = {
+                "mode": "member",
+                "batch_id": head["id"],
+                "version": head["version"],
+                "task_id": task["id"] if task is not None else None,
+                "kind": task["kind"] if task is not None else "",
+                "input_id": current["id"],
+                "input_ids": [m["input_id"] for m in self._members(head["id"]) if not m["withdrawn"]],
+                "actor": actor,
+                "rule": "`gerat eject`",
+                "kept": self._kept_refs(head, task),
+                "at": now,
+            }
+            with self.store.transaction():
+                self._set_state("stalled_head_eject", record)
+                self.store.journal(
+                    now,
+                    "head-pull",
+                    head["id"],
+                    number=number,
+                    actor=actor,
+                    task_id=record["task_id"],
+                    kept=record["kept"],
+                )
+            result = self._finish_head_pull(record, now)
+            self._refresh_snapshot()
+            return result
+
+    def _stalled_head_eject_overtaken(self, pending: dict[str, Any], batch: dict[str, Any] | None, now: float) -> bool:
+        """A recorded ejection whose batch landed, or was rebuilt at another version, before a pass cut
+        short could finish it: nothing more is done, and the record is closed."""
+        landed = batch is not None and batch["state"] == BATCH_LANDED
+        live = batch is not None and batch["state"] in (BATCH_OPEN, BATCH_HEAD)
+        rebuilt = live and batch["version"] != pending["version"]
+        # An automatic ejection not yet begun (its batch still live) acts only on evidence that still
+        # holds: after a restart, `main` may have moved or the stall may have ended.
+        automatic = pending.get("actor", STALLED_HEAD_ACTOR) == STALLED_HEAD_ACTOR
+        stale = (
+            live
+            and not rebuilt
+            and automatic
+            and (
+                (found := self._stalled_head(batch, now)) is None
+                or found["task"]["id"] != pending["task_id"]
+                or self._stalled_head_landing(batch)
+            )
+        )
+        if not landed and not rebuilt and not stale:
+            return False
+        with self.store.transaction():
+            self.store.journal(
+                now,
+                "stalled-head-eject-abandoned",
+                pending["batch_id"],
+                reason="landed" if landed else "rebuilt" if rebuilt else "no-longer-stalled",
+                version=pending["version"],
+            )
+            self._set_state("stalled_head_eject", None)
+        return True
+
+    def _remove_membership_label(self, row: dict[str, Any]) -> None:
+        """The membership label of a PR the ejection withdrew from waiting, where `_withdraw` leaves it
+        (it removes it only for a member it takes out of a batch): a bump PR keeps no `bors-staging`."""
+        label = self.setting("membership_label")
+        if label and self.setting("publication_enabled"):
+            with self.store.transaction():
+                self._enqueue(
+                    "labels",
+                    f"withdrawn-labels:{row['id']}",
+                    {"number": row["number"], "add": [], "remove": [label], "input_id": row["id"]},
+                )
+
+    def _tip_on_main(self, head: dict[str, Any]) -> bool:
+        """The head's tip is already on the fetched `main`, a landing the next pass records: a pass may
+        have fetched it with the lock free and not yet observed it (`_observe_canonical`)."""
+        try:
+            return chain.is_ancestor(self.clone, head["tip"], self._canonical_ref())
+        except (chain.ChainError, subprocess.SubprocessError, OSError):
+            return True  # unknown: refuse rather than dissolve a head that may have landed
+
+    def _stalled_head_pr(self, row: dict[str, Any] | None) -> str:
+        return self._source_pr(row["number"]) if row is not None else "unknown"
+
     def _head_stage(self, head: dict[str, Any]) -> str:
         task = self._open_task(head)
         if task is not None:
@@ -9297,10 +13713,42 @@ class Controller:
         attempt = self._current_attempt(head)
         return "dispatch" if attempt is None else f"ci ({attempt['outcome']})"
 
+    def _signer_alerts(self) -> list[str]:
+        """A status alert for each forge whose scoreboard signers the last poll could not list: before
+        the rule's `since` instant approvals proceed without the listing, from it on every PR waits."""
+        alerts = []
+        for forge, poll in (
+            ("GitHub", self._state("approval_poll")),
+            ("Forgejo", self.store.get_setting("state:forgejo_observation")),
+        ):
+            signers = (poll or {}).get("signers") if isinstance(poll, dict) else None
+            if not isinstance(signers, dict) or not signers.get("error"):
+                continue
+            if signers.get("fallback"):
+                effect = (
+                    "approvals proceed until the rule begins at "
+                    f"{signers.get('starts_at')}, then every PR waits unless the listing succeeds"
+                )
+            elif signers.get("listed"):
+                effect = "deciding by the last listing until it is an hour old"
+            else:
+                effect = "every PR waits for admission"
+            alerts.append(
+                f"{forge} scoreboard signers {signers.get('label')} not listed ({effect}): {signers['error']}"
+            )
+        return alerts
+
     def _progress_alerts(self, now: float) -> list[str]:
         """The status alerts of stalled repairs and of a head without progress, with times in AEDT."""
         alerts = []
         for stall in self._repair_stalls().values():
+            if stall.get("source") == "releases":
+                alerts.append(
+                    f"{repair_stall.ALERT_TEXT}: batch {stall['batch_id']} {stall['kind']} task {stall['task_id']} "
+                    f"given back {stall['releases']} times in a row as {stall['reason']} with the same error since "
+                    f"{repair_stall.clock(stall['since'])}; {stall['findings'][0]}"
+                )
+                continue
             line = (
                 f"{repair_stall.ALERT_TEXT}: batch {stall['batch_id']} {stall['kind']} task {stall['task_id']} "
                 f"retained tip {stall['tip'][:12]} with the same findings {stall['checkpoints']} times since "
@@ -9310,8 +13758,6 @@ class Controller:
                 f"retained tip {stall['tip'][:12]} with the same findings {stall['checkpoints']} times since "
                 f"{repair_stall.clock(stall['since'])}; claimable again"
             )
-            if stall.get("conclusion"):
-                line += f"; agent: {stall['conclusion']}"
             alerts.append(line)
         state = self._state("head_progress")
         if state and state.get("alerted_at"):
@@ -9363,15 +13809,15 @@ class Controller:
     def _notice_content(self, record: dict[str, Any], marker: str) -> str:
         lines = [
             f"**Tau Ceti merge queue: {record['action']} on head batch {record['batch_id']} "
-            f"(version {record['version']})**",
+            f"(version {record['version']})**"
+            if record["batch_id"] is not None
+            else f"**Tau Ceti merge queue: {record['action']}**",
             "",
             f"Why: {escalation.quote(record['cause'], 500)}",
             f"What the queue did: {escalation.quote(record['detail'], 1000)}",
         ]
         if record.get("lines"):
             lines += ["", "```text", *(escalation.quote(line, 300) for line in record["lines"]), "```"]
-        if record.get("conclusion"):
-            lines += ["", f"The agent's own conclusion: {escalation.quote(record['conclusion'], 1000)}"]
         if self.public_url:
             lines += ["", f"Status: {self.public_url.rstrip('/')}/status"]
         lines += ["", f"Alert ID: {marker}"]
@@ -9380,6 +13826,10 @@ class Controller:
     # --- promotion and landing ---------------------------------------------------------------------
 
     def _promote(self, head: dict[str, Any], attempt: dict[str, Any], now: float) -> None:
+        if (attempt["head_sha"], attempt["base_sha"]) != (head["tip"], head["base"]):
+            # A pass promotes exactly the tip and base it verified, nothing else.
+            self._reasons.append(f"head {head['id']}: attempt {attempt['id']} verified another tip; not promoted")
+            return
         candidate_ci = self._candidate_coordinator(attempt_id=attempt["id"])
         if self._mixed_inert_batch(head):
             self._reasons.append("Forgejo admission is disabled; retaining the mixed batch")
@@ -9389,18 +13839,14 @@ class Controller:
                 f"publication disabled: would fast-forward {self.canonical_branch} from {head['base'][:12]} to {head['tip'][:12]}"
             )
             return
-        key = f"promote:{head['id']}:{head['version']}:{head['tip']}"
+        key = self._promotion_key(head, attempt, candidate_ci is not None)
         primary_binding = {}
         generation = self.store.get_setting("mixed:primary_generation", 0)
         if generation or self.mixed is not None and self.mixed.mode == "admit":
-            key += f":primary:{generation}"
             primary_binding = {
                 "primary": self.store.get_setting("mixed:primary", "github"),
                 "primary_generation": generation,
             }
-        if candidate_ci is not None:
-            generation = self.store.get_setting(f"source-ci:promotion-generation:{attempt['id']}", 0)
-            key += f":source:{attempt['id']}:{generation}"
         if self.store.row("outbox", {"key": key}) is None:
             with self.store.transaction():
                 self.store.update("batches", {"id": head["id"]}, expected_parent=head["base"])
@@ -9435,8 +13881,13 @@ class Controller:
         if getattr(self.store, "_depth", 0):
             facts = self._landing_facts(batch, candidates, landed_ranges, publish=publish, partial=True)
         else:
-            with self._lock.unlocked():
-                facts = self._landing_facts(batch, candidates, landed_ranges, publish=publish, partial=True)
+            # `gerat eject` is refused for this batch while the lock is free (`eject_from_head`).
+            self._recording_landing = batch["id"]
+            try:
+                with self._lock.unlocked():
+                    facts = self._landing_facts(batch, candidates, landed_ranges, publish=publish, partial=True)
+            finally:
+                self._recording_landing = None
             current = self.store.row("batches", {"id": batch["id"]}) or batch
             if current["state"] == BATCH_LANDED:
                 return  # another path recorded this landing while the lock was free
@@ -9653,6 +14104,7 @@ class Controller:
             f"rejected-close:{batch['id']}:{number}",
             {"number": number, "rejected": True, "head_sha": member["accepted_head"], "input_id": member["input_id"]},
         )
+        self._status_notice({"id": member["input_id"], "number": number}, "removed")
 
     def _withdraw_member(
         self,
@@ -9712,12 +14164,23 @@ class Controller:
         if not self.setting("publication_enabled"):
             return
         number = member["number"]
+        self._status_notice({"id": member["input_id"], "number": number}, "removed")
         marker = f"<!-- {COMMENT_MARKER} withdrawn:{self._source_pr(number)}:{member['input_id']} -->"
-        self._enqueue(
-            "comment",
-            f"withdrawn-comment:{member['input_id']}",
-            {"number": number, "body": comment + "\n\n" + marker, "marker": marker},
-        )
+        if reason == EMPTY_COMMIT:
+            # The PR stays open at its accepted head: hand that head to its worker.
+            self._recovery_request(
+                f"recovery-withdrawn:{member['input_id']}",
+                number,
+                member["accepted_head"],
+                comment + "\n\n" + marker,
+                marker,
+            )
+        else:
+            self._enqueue(
+                "comment",
+                f"withdrawn-comment:{member['input_id']}",
+                {"number": number, "body": comment + "\n\n" + marker, "marker": marker},
+            )
         label = self.setting("membership_label")
         if label:
             self._enqueue(
@@ -9762,10 +14225,36 @@ class Controller:
             lines.append("- no findings were recorded")
         return lines
 
+    @staticmethod
+    def _module_limit(explanation: str) -> bool:
+        """The member was emptied by a prepare under the per-module elaboration limit (decision 395 B):
+        a line of its explanation starts with `module_times.MARKER`."""
+        from .module_times import MARKER
+
+        return any(line.startswith(MARKER) for line in (explanation or "").splitlines())
+
     def _emptied_comment(
-        self, batch: dict[str, Any], member: dict[str, Any], task: dict[str, Any], explanation: str
+        self, batch: dict[str, Any], member: dict[str, Any], task: dict[str, Any] | None, explanation: str
     ) -> str:
         """The withdrawal notice of a member an adopted repair reduced to an empty commit."""
+        if self._module_limit(explanation):
+            lines = [
+                f"The merge queue withdrew this PR from batch {batch['id']}: the batch's build showed that it adds or "
+                "slows down a module beyond the queue's per-module elaboration limit, so the queue reduced it to an "
+                "empty commit. The PR was not merged and stays open; its approval was withdrawn.",
+                "",
+                f"Accepted revision: `{member['accepted_head']}`.",
+                "",
+                "The queue's explanation:",
+                "",
+            ]
+            lines += [f"> {line}" if line else ">" for line in explanation.splitlines()]
+            lines += [
+                "",
+                f"What to do next: rebase onto `{self.canonical_branch}`, make the module faster, push, and approve "
+                "the PR again. A new approval brings it back into the queue.",
+            ]
+            return "\n".join(lines)
         lines = [
             f"The merge queue withdrew this PR from batch {batch['id']}: while repairing the batch, the repair agent "
             "could not make this contribution pass and reduced it to an empty commit. The PR was not merged and "
@@ -9834,6 +14323,7 @@ class Controller:
             {"number": number, "body": body + "\n\n" + marker, "marker": marker},
         )
         self._enqueue("close_pr", f"landed-close:{batch['id']}:{number}", {"number": number})
+        self._status_notice({"id": member["input_id"], "number": number}, "landed")
 
     def _landed_outside_queue(self, member: dict[str, Any]) -> bool:
         """Whether the member's landed commit is the empty one carrying the landing note: its PR was
@@ -10274,6 +14764,133 @@ class Controller:
 
     # --- outbox ------------------------------------------------------------------------------------
 
+    def _status_notice(self, row: dict[str, Any], event: str) -> None:
+        """Have the input's status comment (decision 263 (b)) published again after `event`.
+
+        The comment is rendered when the outbox performs the entry, from the store as it is then, so
+        entries keyed by event may run late or out of order without showing an older state. A
+        person's approval starts the comment; otherwise it starts when the head enters staging, and
+        a withdrawal or removal of an input that never had one posts nothing."""
+        if not self._status_notices_on():
+            return
+        input_id = row["id"]
+        if event in ("withdrawn", "removed", "landed") or event.startswith("moved:"):
+            if self.store.row("outbox", {"key": f"status-notice:{input_id}:started"}) is None:
+                return
+        else:
+            if self.store.row("outbox", {"key": f"status-notice:{input_id}:started"}) is None:
+                self._set_state(STATUS_OPEN, sorted({*self._state(STATUS_OPEN, []), input_id}))
+            self._enqueue("status_notice", f"status-notice:{input_id}:started", {"input_id": input_id})
+        self._enqueue("status_notice", f"status-notice:{input_id}:{event}", {"input_id": input_id})
+
+    def _sweep_status_notices(self, now: float) -> None:
+        """Every STATUS_SWEEP_SECONDS, publish again each live status comment whose state has changed
+        by a path no hook covers (a successor becoming the head, a member returned to waiting, a
+        cancellation by conflict or a missing source). A comment whose input has reached a final state
+        is published once more and then no longer followed."""
+        if not self._status_notices_on():
+            return
+        if now - self._state("status_notice_swept_at", 0) < STATUS_SWEEP_SECONDS:
+            return
+        self._set_state("status_notice_swept_at", now)
+        signatures = self._state("status_notice_signatures", {})
+        still = []
+        for input_id in self._state(STATUS_OPEN, []):
+            row = self.store.row("inputs", {"id": input_id})
+            if row is None:
+                signatures.pop(str(input_id), None)
+                continue
+            signature = self._status_signature(row)
+            if signatures.get(str(input_id)) != signature:
+                digest = hashlib.sha256(signature.encode()).hexdigest()[:16]
+                self._enqueue("status_notice", f"status-notice:{input_id}:sweep:{digest}", {"input_id": input_id})
+                signatures[str(input_id)] = signature
+            if row["state"] in (INPUT_LANDED, INPUT_CANCELLED):
+                signatures.pop(str(input_id), None)
+            else:
+                still.append(input_id)
+        self._set_state(STATUS_OPEN, still)
+        self._set_state("status_notice_signatures", signatures)
+
+    def _status_signature(self, row: dict[str, Any]) -> str:
+        """What the status comment's text depends on, besides the input's own row."""
+        parts: list[Any] = [row["state"], row["reason"], row["batch_id"]]
+        batch = self.store.row("batches", {"id": row["batch_id"]}) if row["batch_id"] else None
+        if batch is not None and row["state"] == INPUT_INSERTED:
+            parts += [batch["state"], *self._batches_ahead(batch)[0]]
+            parts.append(self._state(f"member_head_moved:{row['id']}"))
+        return dumps(parts)
+
+    def _status_notices_on(self) -> bool:
+        return bool(self.setting("status_notices_enabled") and self.setting("publication_enabled"))
+
+    def _status_notice_rendering(self, input_id: int) -> tuple[Any, str, str] | None:
+        """`(number, body, marker)` for an input's status comment, or None when notices are off."""
+        if not self._status_notices_on():
+            return None
+        row = self.store.row("inputs", {"id": input_id})
+        if row is None:
+            return None
+        number = row["number"]
+        evidence = loads(row["evidence"], {})
+        human = evidence.get("kind") in HUMAN_NOTICE_KINDS
+        forge = "forgejo" if isinstance(number, SourceNumber) else "github"
+        view: dict[str, Any] = {
+            "url": notices.progress_url(self.setting("status_notice_url"), number, forge=forge),
+            "input": {
+                "head": row["head_sha"],
+                "state": row["state"],
+                "reason": row["reason"],
+                "actor": evidence.get("actor_login") if human else None,
+                "command": evidence.get("command") if human else None,
+                "human": human,
+            },
+            "final": None,
+        }
+        # The membership that acts for the input: an emergency return leaves a withdrawn slot behind.
+        memberships = self.store.rows("members", {"input_id": input_id}, order="id DESC")
+        member = next((m for m in memberships if not m["removed"] and not m["withdrawn"]), None) or next(
+            iter(memberships), None
+        )
+        batch = self.store.row("batches", {"id": member["batch_id"]}) if member else None
+        if batch is not None:
+            size = len([m for m in self._members(batch["id"]) if not m["withdrawn"]])
+            view["batch"] = {"id": batch["id"], "lane": batch["lane"], "size": size, "state": batch["state"]}
+        if row["state"] == INPUT_LANDED:
+            view["final"] = "landed"
+            view["landed_sha"] = row["landed_sha"] or (member or {}).get("commit_sha")
+        elif (
+            row["state"] == INPUT_CANCELLED
+            and member is not None
+            and member["removed"]
+            and member["removed_reason"] == row["reason"]
+            and row["reason"] in ("unapproved", "cancelled")
+        ):
+            # Taken out of an unsealed batch by `r-` or `cancel` (`withdraw_by_command`).
+            view["left_batch"] = member["batch_id"]
+        elif row["state"] == INPUT_CANCELLED and member is not None:
+            view["final"] = "removed"
+        elif row["state"] == INPUT_INSERTED and batch is not None:
+            view["ahead"], view["head_batch_id"] = self._batches_ahead(batch)
+            view["moved_head"] = self._state(f"member_head_moved:{input_id}")
+        marker = notices.STATUS_MARKER.format(source_pr=self._source_pr(number), input_id=input_id)
+        return number, notices.status_body(view), marker
+
+    def _batches_ahead(self, batch: dict[str, Any]) -> tuple[list[int], int | None]:
+        """The batches expected to be tested before `batch`, in order, and the head's id: the head,
+        then (for an ordinary batch) the control-file lane batch and the older open batches. Emergency
+        batches can still overtake; the notice says "expected"."""
+        head = self._head()
+        if batch["state"] == BATCH_HEAD:
+            return [], batch["id"]
+        ahead = [head["id"]] if head is not None else []
+        if batch["lane"] != LANE_CONTROL:
+            opened = self._open_batches(include_inert=True)
+            lane = [b["id"] for b in opened if b["lane"] == LANE_CONTROL and b["id"] != batch["id"]]
+            older = [b["id"] for b in opened if b["lane"] != LANE_CONTROL and b["id"] < batch["id"]]
+            ahead += lane + older
+        return ahead, head["id"] if head is not None else None
+
     def _enqueue(self, kind: str, key: str, payload: dict[str, Any]) -> None:
         now = self.clock()
         if self.store.row("outbox", {"key": key}) is not None:
@@ -10283,7 +14900,7 @@ class Controller:
     def _drain_outbox(self, now: float) -> None:
         """Perform the due entries: several retained refs go in one push, the rest one by one, until
         `outbox_drain_budget_seconds` of wall time is spent; what remains waits for the next tick,
-        which the loop is woken to run at once.
+        which the loop is woken to run at once, in the order of `_outbox_order`.
 
         The GitHub calls run without the controller lock: each entry is re-read under the lock, its
         call made with the lock let go (`ControllerLock.unlocked`), and the outcome recorded under the
@@ -10292,11 +14909,8 @@ class Controller:
         with self._lock:
             started = time.monotonic()
             budget = float(self.setting("outbox_drain_budget_seconds"))
-            due = [
-                e for e in self.store.rows("outbox", {"state": "pending"}, order="id") if e["next_attempt_at"] <= now
-            ]
-            control = {"promote", "mixed-sync", "cancel_run", "retry_status_delivery"}
-            due.sort(key=lambda entry: (entry["kind"] not in control, entry["id"]))
+            pending = self.store.rows("outbox", {"state": "pending"}, order="id")
+            due = _outbox_order(pending, [e for e in pending if e["next_attempt_at"] <= now], self._outbox_since_sweep)
         performed = 0
         retains = [e for e in due if e["kind"] == "retain_ref"]
         if len(retains) > 1 and hasattr(self.source, "update_refs"):
@@ -10310,6 +14924,7 @@ class Controller:
                 self._wake.set()
                 return
             performed += 1
+            self._outbox_since_sweep = 0 if _is_sweep_refresh(entry) else self._outbox_since_sweep + 1
             self._drain_entry(entry, now)
 
     def _pending_entry(self, entry: dict[str, Any]) -> dict[str, Any] | None:
@@ -10428,10 +15043,31 @@ class Controller:
         if kind == "retain_ref":
             self.source.update_ref(repo, payload["ref"], payload["sha"])
             return "retained"
+        if kind == "source_status":
+            if not isinstance(payload.get("number"), SourceNumber):
+                raise ControllerError("source-status", "source statuses are posted on Forgejo only")
+            return forgejo_pr_build.perform(self, repo, payload)
+        if kind == "status_notice":
+            with self._lock:
+                rendered = self._status_notice_rendering(payload["input_id"])
+            if rendered is None:
+                return "status-notice: off or input gone"
+            number, body, marker = rendered
+            return "status-notice " + str(self.source.post_comment(repo, number, body, marker))
         if kind == "comment":
             return "comment " + str(
                 self.source.post_comment(repo, payload["number"], payload["body"], payload["marker"])
             )
+        if kind == "recovery":
+            head = payload["recovery_head"]
+            pull = self.source.fetch_pr(repo, payload["number"])
+            if pull.state != "open" or pull.head_sha != head:
+                return "stale-head"  # a push or close already answered the refusal of this head
+            comment = self.source.post_comment(
+                repo, payload["number"], payload["body"], payload["marker"], recovery_head=head
+            )
+            self.source.set_labels(repo, payload["number"], [NEEDS_REBASE_LABEL], [READY_TO_MERGE_LABEL])
+            return f"recovery {comment}"
         if kind == "labels":
             if "admission_generation" in payload:
                 work = self.store.row("admission_work", {"repository": repo, "number": payload["number"]})
@@ -10451,6 +15087,74 @@ class Controller:
             self._ensure_labels(repo, payload.get("ensure", []))
             self.source.set_labels(repo, payload["number"], payload.get("add", []), payload.get("remove", []))
             return "labels"
+        if kind == "queue_command":
+            # A Forgejo comment's `gerat`/`bors` commands (`NativePoller._enqueue_queue_commands`),
+            # run as a GitHub comment is run, with the commenter's Forgejo permission.
+            from . import commands
+            from .mixed_sources import ForgejoCommandPort
+
+            if not isinstance(payload["number"], SourceNumber):
+                raise ControllerError("queue-command", "comment commands are read from Forgejo only")
+            if not self.setting("forgejo_commands_enabled"):
+                return "forgejo-commands-disabled"
+            port = ForgejoCommandPort(
+                self.source,
+                self.mixed.native,
+                self.mixed.profile.forgejo.repository.name,
+                payload["author_login"],
+                payload["author_id"],
+            )
+            # Once-only effects. A newer command on the same PR that has already run supersedes this
+            # one (an older entry retried after a newer one ran must not undo it). The reads are made
+            # before anything happens, so a transient failure there retries cleanly; once effects
+            # start, the entry is marked started and is never run again, even if a reply fails.
+            order = payload["order"]
+            performed = self.store.get_setting(payload["performed_key"], [0, 0])
+            if order < performed:
+                return "superseded"
+            started_key = f"state:queue_command_started:{payload['comment_id']}"
+            if self.store.get_setting(started_key, False):
+                return "already-run"
+            port.prepare(repo, int(payload["number"]))
+            with self._lock:
+                self.store.set_setting(started_key, True, "native queue policy", self.clock())
+                if order > self.store.get_setting(payload["performed_key"], [0, 0]):
+                    self.store.set_setting(payload["performed_key"], order, "native queue policy", self.clock())
+            context = commands.CommentContext(
+                repo=repo,
+                pr_number=int(payload["number"]),
+                actor_login=payload["author_login"],
+                actor_id=payload["author_id"],
+                body=payload["body"],
+                created_at=payload["created_at"],
+                comment_id=payload["comment_id"],
+                comment_url=payload["comment_url"],
+            )
+            return f"queue-command: {len(commands.run_comment(self, port, context))} replies"
+        if kind == "self_tested_request":
+            # A Forgejo PR author's `self-tested` or `-self-tested` comment (`NativePoller`), applied
+            # as GitHub's labels-from-comments workflow applies it: only from the PR's current author,
+            # and a request only while the PR is open.
+            from tauceti_tools.self_tested import LABEL
+
+            if not isinstance(payload["number"], SourceNumber):
+                raise ControllerError("self-tested-request", "comment requests are read from Forgejo only")
+            if payload["order"] < self.store.get_setting(payload["newest_key"], [0, 0]):
+                return "superseded"  # a newer request on this PR decides
+            pull = self.source.fetch_pr(repo, payload["number"])
+            if getattr(pull, "author_id", None) != payload["author_id"]:
+                return "not-author"
+            if payload["add"]:
+                if pull.state != "open":
+                    return "not-open"
+                if LABEL in pull.labels:
+                    return "already-labelled"
+                self.source.set_labels(repo, payload["number"], [LABEL], [])
+                return "self-tested"
+            if LABEL not in pull.labels:
+                return "already-unlabelled"
+            self.source.set_labels(repo, payload["number"], [], [LABEL])
+            return "-self-tested"
         if kind == "close_pr":
             pull = self.source.fetch_pr(repo, payload["number"])
             if pull.state == "closed":
@@ -10779,6 +15483,8 @@ class Controller:
                     f"CI infrastructure backoff since {backoff['since']:.0f}: {backoff['retries']} automatic retries"
                 )
             alerts.extend(self._progress_alerts(now))
+            alerts.extend(self._emergency_alerts(now))
+            alerts.extend(bump_auto.alerts(self))
             loop_termination = {
                 "infrastructure_backoff": backoff or None,
                 "repair_stalls": list(self._repair_stalls().values()),
@@ -10795,6 +15501,7 @@ class Controller:
             stuck = stuck_heads.read(self.stuck_heads_report, now, self.repository)
             if (stuck_alert := stuck_heads.alert(stuck, now)) is not None:
                 alerts.append(stuck_alert)
+            alerts.extend(self._signer_alerts())
             tasks = self.store.rows("tasks", {"state": TASK_OPEN}, order="id")
             return {
                 "schema": STATUS_SCHEMA,
@@ -10843,6 +15550,7 @@ class Controller:
                 ),
                 "head": head_status,
                 "emergency": self._emergency_status(),
+                "bump_auto": bump_auto.status(self),
                 "external_head": self._external_head_status(),
                 "approvals": {
                     "webhook": counters.get("approvals_webhook", 0),
@@ -10951,6 +15659,25 @@ class Controller:
             **self._preparation_status(batch, members, now),
             "pre_rebase": self._pre_rebase_status(batch),
             "background": self._background_status(batch, now),
+            "early_staging": self._early_status(batch),
+        }
+
+    def _early_status(self, batch: dict[str, Any]) -> dict[str, Any] | None:
+        """The batch's latest early attempt (`_early_staging`), or None."""
+        attempts = self._early_attempts(batch_id=batch["id"])
+        if not attempts:
+            return None
+        attempt = attempts[-1]
+        return {
+            "attempt_id": attempt["id"],
+            "kind": attempt["dispatch_kind"],
+            "tip": attempt["head_sha"],
+            "onto": attempt["base_sha"],
+            "run_id": attempt["run_id"],
+            "run_status": attempt["run_status"],
+            "outcome": attempt["outcome"],
+            "cancelled": attempt["cancelled_at"] is not None,
+            "html_url": attempt["html_url"],
         }
 
     def _background_status(self, batch: dict[str, Any], now: float) -> dict[str, Any]:
@@ -11024,8 +15751,15 @@ class Controller:
             "source": batch["pre_rebase_source"],
             "at": batch["pre_rebase_at"],
             "current": bool(batch["pre_rebase_onto"])
-            and batch["pre_rebase_onto"] == target
+            and batch["pre_rebase_onto"] in (target, self._overlap_onto(batch))
             and batch["pre_rebase_source"] == batch["tip"],
+            # The next batch whose pre-rebased chain this batch is pre-rebased onto (decision 294); None
+            # when it is the next batch, pre-rebased onto the head's tip.
+            "behind_next": overlap[0]["id"]
+            if (overlap := self._pre_rebase_overlap()) is not None
+            and overlap[1]["id"] == batch["id"]
+            and batch["pre_rebase_onto"] == overlap[0]["pre_rebase_tip"]
+            else None,
             "edited": sorted(loads(batch["pre_rebase_edits"], {})),
             "task_id": None if task is None else task["id"],
             "preparation": preparation,
@@ -11034,6 +15768,18 @@ class Controller:
             "prepare_claimed": preparing is not None
             and bool(self._active_claims(batch["id"], task_id=preparing["id"])),
             "prepare_blocked": None if preparing is not None or prepared else self._pre_rebased_prepare_blocked(batch),
+            # Decision 299 C: the control-file lane head whose unchecked tip this pre-rebase sits on, when
+            # its preparation runs or ran there; None otherwise.
+            "unchecked_lane_tip": self._unchecked_lane_onto(batch["pre_rebase_onto"])
+            if preparing is not None or prepared
+            else None,
+            # Decision 200: why the worker's verification of the prepared tip would not stand in for
+            # staging's checks; None when it would. Only for a verified tip.
+            "attestation_problem": self._attestation_problem(
+                batch["pre_rebase_attestation"], batch["pre_rebase_verified"], batch["id"]
+            )
+            if batch["pre_rebase_verified"] and batch["pre_rebase_verified"] == batch["pre_rebase_tip"]
+            else None,
         }
 
     def _batch_status(self, batch: dict[str, Any], now: float) -> dict[str, Any]:
@@ -11097,6 +15843,13 @@ class Controller:
         info["expected_parent"] = head["expected_parent"]
         info["first_dispatch_at"] = head["first_dispatch_at"]
         info["based_on_canonical"] = head["base"] == self._canonical
+        # Decision 174: the next batch is verified and repaired on the head's tip only while this holds.
+        info["tip_verified"] = self._head_tip_verified(head)
+        # Decision 200: why the worker's verification of the head's tip would not stand in for staging's
+        # checks; None when it would (only for a verified tip).
+        info["attestation_problem"] = (
+            self._attestation_problem(head["attestation"], head["tip"], head["id"]) if info["tip_verified"] else None
+        )
         task = self._open_task(head)
         info["task"] = None if task is None else self._task_status(task)
         attempt = self._current_attempt(head)
@@ -11115,16 +15868,6 @@ class Controller:
         else:
             stage = attempt["outcome"]
         info["stage"] = stage
-        wait = self._state("base_cache_wait")
-        info["base_cache_wait"] = None
-        if wait and wait["batch_id"] == head["id"] and wait["base"] == head["base"]:
-            info["base_cache_wait"] = wait
-            alert_after = int(settings["base_cache_alert_seconds"])
-            if alert_after and now - wait["since"] >= alert_after:
-                alerts.append(
-                    f"head {head['id']} has waited {now - wait['since']:.0f}s for base {head['base']} cache to be "
-                    f"published: {wait['detail']}"
-                )
         if candidate_ci is not None:
             failure = self.store.get_setting(f"source-ci:freeze-error:{head['id']}")
             if failure and failure["binding"] == [head["version"], head["tip"], head["base"]] and failure["count"] >= 3:
@@ -11134,6 +15877,10 @@ class Controller:
         if attempt is not None:
             ci = {
                 "attempt_id": attempt["id"],
+                # `staging`, or `attested` for an attested landing (decision 200); `early` when it was
+                # sent before the batch was the head (`_early_staging`).
+                "kind": attempt.get("dispatch_kind") or DISPATCH_STAGING,
+                "early": bool(attempt.get("early")),
                 "dispatch_id": attempt["dispatch_id"],
                 "request_id": attempt["request_id"],
                 "dispatch_state": attempt["dispatch_state"],

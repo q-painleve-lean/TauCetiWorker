@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """M8: verify the host agent argv is byte-for-byte what round.sh's run_agent builds."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import io
+import json
 import os
 import sys
 import tempfile
@@ -13,6 +17,8 @@ sys.path.insert(0, str(REPO))
 import tauceti_worker as tc
 
 P = "DO THE WORK"
+# Every host Claude round's Bash starts from the worker's startup file, which closes stdin.
+CLAUDE_SETTINGS = ["--settings", json.dumps({"env": {"CLAUDE_ENV_FILE": str(tc.agents.AGENT_BASH_ENV)}})]
 fails = 0
 
 
@@ -62,10 +68,11 @@ check(
         "stream-json",
         "--verbose",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--dangerously-skip-permissions",
+        *CLAUDE_SETTINGS,
     ],
 )
 assert "ANTHROPIC_API_KEY" not in env, "claude env must drop ANTHROPIC_API_KEY (bills the Max plan)"
@@ -91,18 +98,44 @@ check(
             "stream-json",
             "--verbose",
             "--model",
-            "claude-opus-5-5",
+            "claude-opus-5-6",
             "--effort",
             "high",
             "--dangerously-skip-permissions",
+            *CLAUDE_SETTINGS,
         ],
         True,
     ),
 )
 a, _, stdin = tc.host_agent_launch(LONG, "codex")
 check("codex long prompt on stdin", (a[-2:], stdin == LONG), (["--skip-git-repo-check", "-"], True))
+a, _, stdin = tc.host_agent_launch(LONG, "agy")
+check(
+    "agy long prompt uses stream-json stdin",
+    (
+        "--input-format" in a and "-p" not in a,
+        json.loads(stdin)["message"]["content"] == LONG if stdin else False,
+    ),
+    (True, True),
+)
 a, _, stdin = tc.host_agent_launch(LONG, "deepseek")
 check("pi takes the prompt in argv only", (a[-1] == LONG, stdin), (True, None))
+
+a, env = tc.host_agent_argv(P, "agy")
+check(
+    "agy",
+    a,
+    [
+        "agy",
+        "-p",
+        P,
+        "--output-format",
+        "stream-json",
+        "--model",
+        "gemini-pro-orchestrator-neon",
+        "--dangerously-skip-permissions",
+    ],
+)
 
 a, env = tc.host_agent_argv(P, "kiro")
 check(
@@ -427,10 +460,11 @@ check(
         "stream-json",
         "--verbose",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--dangerously-skip-permissions",
+        *CLAUDE_SETTINGS,
     ],
 )
 tc.agents.CLAUDE_CMD = "   "
@@ -446,10 +480,11 @@ check(
         "stream-json",
         "--verbose",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--effort",
         "high",
         "--dangerously-skip-permissions",
+        *CLAUDE_SETTINGS,
     ],
 )
 tc.agents.CLAUDE_CMD = _saved
@@ -465,7 +500,7 @@ check(
     "Bubble Claude inner command",
     tc.agent_inner_cmd("claude"),
     'env ANTHROPIC_API_KEY= OPENAI_API_KEY= CLAUDECODE= claude -p "$(cat /opt/round/prompt.txt)" '
-    "--output-format stream-json --verbose --model claude-opus-5-5 --effort high "
+    "--output-format stream-json --verbose --model claude-opus-5-6 --effort high "
     "--dangerously-skip-permissions",
 )
 

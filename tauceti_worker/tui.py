@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -14,15 +15,18 @@ from .config import (
     _only_label,
     _skip_label,
     extra_roadmap_prompt,
+    goal,
+    goal_only,
     roadmap_areas,
     roadmap_only,
     roadmap_skip,
     roadmap_targets,
+    roadmap_targets_fallback,
 )
 from .constants import ALLOWED_TASKS, KIND_BY_NAME, KIND_KEYS, TAUCETI
 from .github import GitHub
 from .paths import entry_cmd
-from .quota import Quota, _read_json_file, quota_line
+from .quota import Provider, Quota, _read_json_file, quota_line
 from .review_state import ReviewState
 from .survey import Candidate, Counters, Survey, survey
 from .worker_manager import (
@@ -91,7 +95,10 @@ def _roadmap_note(sv: Survey, esc=lambda s: s) -> tuple[str, str]:
     if (umbrella := getattr(sv, "umbrella", None)) is not None:
         only += f" (umbrella of {len(umbrella.scope)} areas)"
     if sv.roadmap_backpressure:
-        return "⛔", f"backpressure: {sv.n_mine_open}/{sv.max_open_prs} open in scope  (only: {only}){skip_note}"
+        count = (
+            f"{sv.n_mine_open}" if getattr(sv, "open_count_complete", True) else f"{sv.n_mine_open}+? (count unknown)"
+        )
+        return "⛔", f"backpressure: {count}/{sv.max_open_prs} open in scope  (only: {only}){skip_note}"
     return "∞", f"only: {only}{skip_note}"
 
 
@@ -154,6 +161,9 @@ def render_survey(
     titles = {candidate_key(p): p.title for p in sv.open_prs}
 
     header = f"[bold]{TAUCETI}[/]   worker: {sv.worker_id}   open: {sv.status_label_line()}"
+    if not getattr(sv, "open_totals_complete", True):
+        stale = ", ".join(getattr(sv, "_stale_totals", ())) or "this source"
+        header += f" (incomplete: {stale} listing stale)"
     if account := os.environ.get("TAUCETI_GITHUB_ACCOUNT"):
         header += "\ngithub: " + escape(account)
     if getattr(sv, "source_states", None):
@@ -196,6 +206,9 @@ def launch_cmd(
     github_account: str | None = None,
     extra_roadmap_prompt: str | None = None,
     roadmap_targets: Path | None = None,
+    roadmap_targets_fallback: bool = False,
+    goal: str | None = None,
+    goal_only: bool = False,
 ) -> list[str]:
     """Build the exact `tauceti work` command a TUI action runs/spawns (also shown via 'copy command').
     `roadmap_only`/`roadmap_skip` (the raw env values for the current roadmap dials) are embedded as
@@ -223,6 +236,12 @@ def launch_cmd(
         cmd.append(f"--extra-roadmap-prompt={extra_roadmap_prompt}")  # one argument: the text may start with `-`
     if roadmap_targets is not None:
         cmd += ["--roadmap-targets", str(Path(roadmap_targets).expanduser().resolve())]
+        if roadmap_targets_fallback:
+            cmd.append("--roadmap-targets-fallback")
+    if goal is not None:
+        cmd += ["--goal", goal]
+        if goal_only:
+            cmd.append("--goal-only")
     return cmd
 
 
@@ -258,7 +277,7 @@ def _dashboard_app(cfg, loader=None):
     from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static
     from textual.widgets.option_list import Option
 
-    MODELS = ["auto", "codex", "claude", "kiro", "deepseek", "minimax"]
+    MODELS = ["auto", "codex", "claude", "agy", "kiro", "deepseek", "minimax"]
 
     class WorkGrid(DataTable):
         # Never take focus: the App owns ↑/↓/←/→ (move + expand/collapse). If the table grabbed focus
@@ -270,6 +289,11 @@ def _dashboard_app(cfg, loader=None):
         gh = GitHub()
         sv = dashboard_survey(cfg, gh)
         _, q = Quota(cfg).choose(None)
+        if shutil.which("agy"):
+            try:
+                q["agy"] = Quota(cfg).agy()
+            except Exception as e:
+                q["agy"] = Provider("agy", False, None, error=str(e))
         areas = roadmap_areas(gh)  # [] on failure; the area picker falls back to free text
         return sv, q, areas
 
@@ -854,6 +878,9 @@ def _dashboard_app(cfg, loader=None):
                     skip,
                     extra_roadmap_prompt=guidance,
                     roadmap_targets=roadmap_targets(),
+                    roadmap_targets_fallback=roadmap_targets_fallback(),
+                    goal=goal(),
+                    goal_only=goal_only(),
                 )
             )
             loop = " ".join(
@@ -867,6 +894,9 @@ def _dashboard_app(cfg, loader=None):
                     skip,
                     extra_roadmap_prompt=guidance,
                     roadmap_targets=roadmap_targets(),
+                    roadmap_targets_fallback=roadmap_targets_fallback(),
+                    goal=goal(),
+                    goal_only=goal_only(),
                 )
             )
             copied = True
@@ -895,6 +925,9 @@ def _dashboard_app(cfg, loader=None):
                         github_account=os.environ.get("TAUCETI_GITHUB_ACCOUNT"),
                         extra_roadmap_prompt=guidance,
                         roadmap_targets=str(targets) if (targets := roadmap_targets()) is not None else None,
+                        roadmap_targets_fallback=roadmap_targets_fallback(),
+                        goal=goal(),
+                        goal_only=goal_only(),
                     )
                     self.notify(
                         f"saved {spec.id} in {self.workers_config}\nmanager will keep it running",
@@ -941,9 +974,16 @@ def dashboard_survey(cfg, gh):
         from .multi_source import display_survey
 
         return display_survey(cfg, gh)
+    from types import SimpleNamespace
+
+    from .account_pressure import count_account
     from .umbrellas import display_umbrella
 
-    return survey(cfg, gh, ReviewState(cfg, gh), Counters(cfg), deep=True, umbrella=display_umbrella(gh))
+    sv = survey(cfg, gh, ReviewState(cfg, gh), Counters(cfg), deep=True, umbrella=display_umbrella(gh))
+    if not sv.github_failed and not sv.dependency_wait:
+        # Show the gate the worker enforces: the account's open PRs on every project forge.
+        count_account(SimpleNamespace(cfg=cfg, gh=gh), {"github": sv})
+    return sv
 
 
 def cmd_tui(args) -> int:

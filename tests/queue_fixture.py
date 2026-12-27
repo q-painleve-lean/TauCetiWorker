@@ -6,6 +6,9 @@ a controllable clock and no inference. The tests are named after the acceptance 
 `docs/redesign/specs/ai-merge-queue.md`; the mapping is in `docs/queue/controller.md`.
 """
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import io
 import json
 import sys
@@ -36,9 +39,11 @@ from tauceti_queue.controller import (  # noqa: E402
     CANDIDATE_BUILD_STEP,
     CANDIDATE_HANDOFF_STEP,
     CANDIDATE_PUBLICATION_JOB,
+    DEFAULT_SETTINGS,
     LOG_GRACE_SECONDS,
     MERGED_TITLE_PREFIX,
     MISSING_SOURCE_WATCH,
+    Controller,
     ControllerError,
     TaskError,
     publishing,
@@ -725,7 +730,13 @@ class ProgressAlertNotifier(unittest.TestCase):
         self.assertIn("ops", urllib.parse.unquote(calls[0][1]))
         posted = urllib.parse.parse_qs(calls[1][2].decode())
         self.assertEqual(
-            posted, {"type": ["stream"], "to": ["ops"], "topic": ["fleet health"], "content": ["hello m1"]}
+            posted,
+            {
+                "type": ["stream"],
+                "to": ["ops"],
+                "topic": ["fleet health"],
+                "content": [":robot: Claude says: hello m1"],
+            },
         )
         from tauceti_worker import audit_alerts
 
@@ -980,7 +991,7 @@ DRIVER_FAILURE = {
 
 
 class StallSignature(unittest.TestCase):
-    """The failure signature and the agent's conclusion (`tauceti_queue/repair_stall.py`)."""
+    """The failure signature (`tauceti_queue/repair_stall.py`)."""
 
     def test_identical_failures_share_a_signature_whatever_varies_between_runs(self):
         first = {
@@ -1010,15 +1021,6 @@ class StallSignature(unittest.TestCase):
             repair_stall.signature(tip, [dict(first, message="unused variable `x`")]),
             "another message",
         )
-
-    def test_the_conclusion_keeps_why_the_agent_cannot_progress(self):
-        text = repair_stall.conclusion(TASK_1415_CONCLUSION)
-        self.assertIn("a human has to do", text)
-        self.assertIn("No content change in the PRs will fix this failure", text)
-        self.assertNotIn("Focused checks", text)
-        self.assertLessEqual(len(text), repair_stall.CONCLUSION_LIMIT)
-        self.assertEqual(repair_stall.conclusion("Fixed the import.\n\nAll checks pass."), "Fixed the import.")
-        self.assertEqual(repair_stall.conclusion(None), "")
 
     def test_the_backoff_doubles_up_to_its_maximum(self):
         self.assertEqual(
@@ -1074,14 +1076,14 @@ class StalledRepair(QueueFixture):
         self.assertEqual((entry["state"], entry["result"]), ("done", "journal-only"))
         content = json.loads(entry["payload"])["content"]
         self.assertIn("repair-stalled", content)
-        self.assertIn("a human has to do", content)
         self.assertIn("driver failure", content)
+        self.assertNotIn("a human has to do", content, "the alert reports the stall, not the agent's message")
         status = self.controller.status()
         alerts = [a for a in status["alerts"] if a.startswith("repair stalled")]
         self.assertEqual(len(alerts), 1, status["alerts"])
         self.assertIn(f"task {task.task_id}", alerts[0])
         self.assertIn("AEDT", alerts[0])
-        self.assertIn("agent: ", alerts[0])
+        self.assertNotIn("agent: ", alerts[0])
         self.assertFalse(any("unclaimed for" in a for a in status["alerts"]), "backed off on purpose")
         self.assertEqual(status["head"]["repair_stall"]["checkpoints"], 3)
         # Backed off: the same code is not offered the task for 30 minutes, then 60, ...
@@ -1177,7 +1179,7 @@ class StalledRepair(QueueFixture):
             self.checkpoint()
         self.tick()
         self.assertEqual(len(target.messages), 1)
-        self.assertIn("The agent's own conclusion", target.messages[0])
+        self.assertNotIn("The agent's own conclusion", target.messages[0])
         self.assertEqual(self.notifier.messages, [], "never the escalation direct messages")
 
     def test_turning_the_head_alert_off_clears_an_active_one(self):
@@ -1229,6 +1231,172 @@ class StalledRepair(QueueFixture):
         self.assertFalse(any(repair_stall.HEAD_ALERT_TEXT in a for a in self.controller.status()["alerts"]))
 
 
+class RepairReleaseStall(QueueFixture):
+    """A head repair whose claims keep ending as releases with the same error is stalled too: one
+    progress alert within a few claims, the task stays offered, and the stall ends when the error
+    changes or the task is settled (docs/queue/escalation.md, "Stalled repair"). Batch 506's repair
+    task 1521 was released 332 times in 7 hours with `KeyError: 'members'` and nobody was told."""
+
+    ERROR = "KeyError: 'members'"
+
+    def setUp(self):
+        super().setUp()
+        self.notifier = self.controller.notifier = RecordingNotifier()
+        # These tests follow one task through many releases; pulling a stalled ordinary head is tested
+        # in tests/queue_controller.py (StalledOrdinaryHead).
+        self.controller.set_setting("stalled_head_eject_ordinary", False, "t")
+        self.github.ci_policy = lambda head, _base, _members: (
+            ("fail", [DRIVER_FAILURE]) if self.repo.file_at(head, "Bad.lean") is not None else ("pass", [])
+        )
+        self.approve(101, {"Bad.lean": "bad\n"})
+        self.approve(102, {"B.lean": "b\n"})
+        self.tick()
+        self.run_ci()
+        self.tick()
+        self.assertEqual(self.controller.status()["head"]["stage"], "repair")
+
+    def release(self, reason="artifacts_unavailable", error=ERROR, revision="a" * 40):
+        task = self.controller.claim_task("repair-3", "admin-worker", worker_revision=revision)
+        self.assertIsNotNone(task, "the task stays offered")
+        self.controller.release_task(task.task_id, task.claim_token, reason, error)
+        self.clock.advance(120)  # task 1521's claims were given back every two minutes or so
+        return task
+
+    def escalated(self, action):
+        return [e for e in self.controller.store.journal_entries("escalated") if e["detail"]["action"] == action]
+
+    def test_identical_releases_alert_once_and_keep_the_task_offered(self):
+        task = None
+        for _ in range(3):
+            task = self.release()
+        self.assertEqual(self.escalated("repair-stalled"), [])
+        self.release()
+        self.assertEqual(len(self.escalated("repair-stalled")), 1)
+        self.tick()
+        entry = self.controller.store.row("outbox", {"kind": "progress-alert"})
+        self.assertEqual((entry["state"], entry["result"]), ("done", "journal-only"))
+        content = json.loads(entry["payload"])["content"]
+        self.assertIn("repair-stalled", content)
+        self.assertIn("KeyError: 'members'", content)
+        self.assertEqual(self.notifier.messages, [], "never the escalation direct messages")
+        alerts = [a for a in self.controller.status()["alerts"] if a.startswith("repair stalled")]
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertIn(f"task {task.task_id} given back 4 times", alerts[0])
+        self.assertIn("AEDT", alerts[0])
+        for _ in range(5):
+            self.release()  # no backoff: the same revision is offered the task at once
+        self.assertEqual(len(self.escalated("repair-stalled")), 1, "one alert per stall")
+        stall = self.controller.status()["loop_termination"]["repair_stalls"][0]
+        self.assertEqual((stall["source"], stall["releases"]), ("releases", 9))
+        self.assertEqual(self.controller.store.journal_entries("repair-stall-claimed"), [])
+
+    def test_volatile_detail_and_stops_do_not_break_the_run(self):
+        self.release(error="SourcesUnavailable: ref /tmp/abc123/x (after 13 attempt(s))")
+        self.release(reason="worker-stopped", error="stopped")
+        self.release(error="SourcesUnavailable: ref /tmp/def456/y (after 12 attempt(s))")
+        self.release(reason="inference_unavailable", error="429")
+        self.release(error="SourcesUnavailable: ref /tmp/0987/z (after 13 attempt(s))")
+        self.assertEqual(self.escalated("repair-stalled"), [])
+        self.release(error="SourcesUnavailable: ref /tmp/fff/w (after 2 attempt(s))")
+        self.assertEqual(len(self.escalated("repair-stalled")), 1)
+
+    def test_another_error_breaks_the_run_and_ends_a_stall(self):
+        for _ in range(3):
+            self.release()
+        self.release(error="ValueError: something else")
+        self.release()
+        self.assertEqual(self.escalated("repair-stalled"), [], "the run restarted")
+        for _ in range(3):
+            self.release()
+        self.assertEqual(len(self.escalated("repair-stalled")), 1)
+        self.release(reason="agent_failed", error="the agent exited 1")
+        self.assertEqual(len(self.escalated("repair-stall-ended")), 1)
+        self.assertEqual(self.controller.status()["loop_termination"]["repair_stalls"], [])
+
+    def test_a_submission_breaks_the_run(self):
+        for _ in range(3):
+            self.release()
+        task = self.controller.claim_task("repair-3", "admin-worker", worker_revision="a" * 40)
+        notes = {"repair_checkpoint": [DRIVER_FAILURE], "worker_revision": "a" * 40}
+        self.controller.submit_task(task.task_id, task.claim_token, task.tip, json.dumps(notes), checkpoint=True)
+        self.clock.advance(120)
+        for _ in range(3):
+            self.release()
+        self.assertEqual(self.escalated("repair-stalled"), [])
+        self.release()
+        self.assertEqual(len(self.escalated("repair-stalled")), 1)
+
+    def test_a_rejected_submission_ends_the_stall(self):
+        for _ in range(4):
+            self.release()
+        task = self.controller.claim_task("repair-3", "admin-worker", worker_revision="b" * 40)
+        result = self.controller.submit_task(task.task_id, task.claim_token, "0" * 40, "{}")
+        self.assertFalse(result.accepted)
+        self.controller.release_task(task.task_id, task.claim_token, "worker-stopped", "stopped")
+        self.tick()
+        self.assertEqual(len(self.escalated("repair-stall-ended")), 1)
+        self.assertEqual(self.controller.status()["loop_termination"]["repair_stalls"], [])
+
+    def test_identical_releases_after_a_submission_are_a_new_stall(self):
+        for _ in range(4):
+            self.release()
+        task = self.controller.claim_task("repair-3", "admin-worker", worker_revision="b" * 40)
+        self.assertFalse(self.controller.submit_task(task.task_id, task.claim_token, "0" * 40, "{}").accepted)
+        self.controller.release_task(task.task_id, task.claim_token, "artifacts_unavailable", self.ERROR)
+        self.clock.advance(120)
+        for _ in range(2):
+            self.release()  # no loop pass in between
+        self.assertEqual(len(self.escalated("repair-stall-ended")), 1)
+        self.assertEqual(self.controller.status()["loop_termination"]["repair_stalls"], [])
+        self.release()
+        self.assertEqual(len(self.escalated("repair-stalled")), 2)
+        self.tick()
+        self.assertEqual(len(self.controller.status()["loop_termination"]["repair_stalls"]), 1)
+
+    def test_many_ignored_releases_do_not_hide_the_run(self):
+        for _ in range(3):
+            self.release()
+        for _ in range(30):
+            self.release(reason="worker-stopped", error="stopped")
+        self.release()
+        self.assertEqual(len(self.escalated("repair-stalled")), 1)
+
+    def test_settling_the_task_ends_the_stall(self):
+        for _ in range(4):
+            self.release()
+        task = self.controller.claim_task("w", "admin-worker", worker_revision="b" * 40)
+        self.github.ci_policy = lambda *_: ("pass", [])
+        agent = self.agent(
+            script=lambda _task: {f"{PROJECT}#101": Resolution({"Bad.lean": "ok\n"}, explanation="Fixed.")}
+        )
+        self.assertTrue(self.controller.submit_task(task.task_id, task.claim_token, agent.produce(task)).accepted)
+        self.tick()
+        self.assertEqual(len(self.escalated("repair-stall-ended")), 1)
+        self.assertEqual(self.controller.status()["loop_termination"]["repair_stalls"], [])
+
+    def test_turning_release_detection_off(self):
+        self.controller.set_setting("repair_stall_releases", 0, "test")
+        for _ in range(6):
+            self.release()
+        self.assertEqual(self.escalated("repair-stalled"), [])
+        self.controller.set_setting("repair_stall_releases", 4, "test")
+        for _ in range(4):
+            self.release()
+        self.assertEqual(len(self.escalated("repair-stalled")), 1)
+        self.controller.set_setting("repair_stall_releases", 0, "test")
+        self.tick()
+        self.assertEqual(len(self.escalated("repair-stall-ended")), 1)
+
+    def test_the_head_alert_names_the_release_stall(self):
+        self.tick()
+        for _ in range(3 * 3600 // 120 + 2):
+            self.release()
+            self.tick()
+        entries = self.escalated("head-no-progress")
+        self.assertEqual(len(entries), 1)
+        self.assertIn("given back", entries[0]["detail"]["detail"])
+
+
 class WithdrawnAtAdoption(QueueFixture):
     """An adopted repair that empties an ordinary member sends it back to its author at once."""
 
@@ -1272,6 +1440,9 @@ class WithdrawnAtAdoption(QueueFixture):
         self.assertIn(f"Accepted revision: `{row['head_sha']}`", body)
         self.assertIn("> Dropped F102.lean: it cannot compile against #101.", body)
         self.assertIn("What to do next: rebase onto `main`", body)
+        self.assertTrue(body.startswith(f"Merge-queue recovery for head `{row['head_sha'][:7]}`: "))
+        self.assertIn(f"<!--tauceti-rebase:v1 {row['head_sha']}-->", body.splitlines())
+        self.assertIn("needs-rebase", self.github.labels[102])
         self.assertNotIn("bors-staging", self.github.labels[102])
         self.assertEqual(self.controller.store.journal_entries("member-withdrawn-empty")[0]["detail"]["number"], 102)
         # The batch lands without it: no second comment, no close, not counted as landed or rejected.
@@ -1284,6 +1455,23 @@ class WithdrawnAtAdoption(QueueFixture):
         counters = self.controller.status()["counters"]
         self.assertEqual((counters["prs_landed"], counters.get("prs_rejected", 0)), (1, 0))
         self.assertEqual(self.controller.input_for(PROJECT, 102)["reason"], "empty-commit")
+
+    def test_a_member_removed_under_the_module_time_limit_gets_the_queues_explanation(self):
+        """Decision 395 B: the worker's explanation names the module, its time and the limit."""
+        from tauceti_queue import module_times
+
+        note = module_times.MARKER + " `TauCeti.F102` took 900 s to elaborate; a new module may take at most 300 s."
+        self.emptied(explanation=note)
+        row = self.controller.input_for(PROJECT, 102)
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "empty-commit"))
+        self.tick()
+        [comment] = self.github.comments_for(102)
+        body = comment["body"]
+        self.assertIn("beyond the queue's per-module elaboration limit", body)
+        self.assertNotIn("the repair agent could not make this contribution pass", body)
+        self.assertNotIn("What failed", body)
+        self.assertIn("> " + note, body)
+        self.assertIn("make the module faster", body)
 
     def test_a_later_repair_cannot_restore_a_withdrawn_member(self):
         self.emptied()
@@ -1304,8 +1492,8 @@ class WithdrawnAtAdoption(QueueFixture):
     def test_comment_delivery_survives_a_lost_response_and_restart_without_duplicates(self):
         post = self.github.post_comment
 
-        def post_then_fail(*args):
-            post(*args)
+        def post_then_fail(*args, **kwargs):
+            post(*args, **kwargs)
             raise RuntimeError("lost comment response")
 
         with patch.object(self.github, "post_comment", side_effect=post_then_fail):
@@ -1317,7 +1505,7 @@ class WithdrawnAtAdoption(QueueFixture):
         restarted.recover()
         self.clock.advance(restarted.setting("outbox_retry_max_seconds"))
         restarted.tick()
-        self.assertEqual(restarted.store.count("outbox", {"key": "withdrawn-comment:2", "state": "done"}), 1)
+        self.assertEqual(restarted.store.count("outbox", {"key": "recovery-withdrawn:2", "state": "done"}), 1)
         self.assertEqual(len(self.github.comments_for(102)), 1)
 
     def test_a_withdrawn_member_merged_outside_the_queue_lands_with_its_batch(self):
@@ -2047,8 +2235,55 @@ class HeadOperations(QueueFixture):
         self.assertEqual(self.controller.inputs()[0]["state"], "cancelled")
         self.assertEqual(self.controller.inputs()[0]["reason"], "conflicts-with-main")
         self.tick()
-        self.assertIn("conflicts with `main`", self.github.comments_for(101)[0]["body"])
+        head = self.controller.inputs()[0]["head_sha"]
+        body = self.github.comments_for(101)[0]["body"]
+        self.assertIn("conflicts with `main`", body)
+        # A head-bound recovery request: workers rebase exactly this head, and the status labels stop
+        # calling it ready to merge.
+        self.assertTrue(body.startswith(f"Merge-queue recovery for head `{head[:7]}`: "))
+        self.assertIn(f"<!--tauceti-rebase:v1 {head}-->", body.splitlines())
+        self.assertIn("needs-rebase", self.github.labels[101])
+        self.assertNotIn("ready-to-merge", self.github.labels[101])
         self.assertIsNone(self.head())
+
+    def conflicting_approval(self):
+        self.repo.advance_main({"Shared.lean": "line one\nline two by main\nline three\n"})
+        self.approve(
+            101, {"Shared.lean": "line one\nline two by 101\nline three\n"}, start=self.repo.rev_parse("main~1")
+        )
+
+    def test_a_failed_recovery_comment_leaves_the_labels_for_its_retry(self):
+        self.conflicting_approval()
+        with patch.object(self.github, "post_comment", side_effect=RuntimeError("comment refused")):
+            self.tick(2)
+        self.assertNotIn("needs-rebase", self.github.labels.get(101, set()), "labels never precede the comment")
+        self.clock.advance(self.controller.setting("outbox_retry_max_seconds"))
+        self.tick()
+        self.assertIn("needs-rebase", self.github.labels[101])
+        self.assertEqual(len(self.github.comments_for(101)), 1)
+
+    def test_a_recovery_request_for_a_head_already_replaced_is_dropped(self):
+        self.conflicting_approval()
+        self.tick(2)
+        entry = self.controller.store.row("outbox", {"kind": "recovery"})
+        payload = json.loads(entry["payload"])
+        self.github.labels[101] = {"ready-to-merge"}
+        self.github.prs[101]["head_sha"] = "f" * 40  # delivery delayed past a push
+        self.assertEqual(self.controller._perform("recovery", payload, self.clock()), "stale-head")
+        self.assertEqual(self.github.labels[101], {"ready-to-merge"}, "the new head's labels are not touched")
+        self.assertEqual(len(self.github.comments_for(101)), 1)
+
+    def test_a_conflict_request_removes_ready_to_merge_and_quotes_no_markers(self):
+        self.repo.advance_main({"Shared.lean": "line one\nline two by main\nline three\n"})
+        self.approve(
+            101, {"Shared.lean": "line one\nline two by 101\nline three\n"}, start=self.repo.rev_parse("main~1")
+        )
+        self.github.labels.setdefault(101, set()).add("ready-to-merge")
+        self.tick(2)
+        self.assertEqual(self.github.labels[101] & {"needs-rebase", "ready-to-merge"}, {"needs-rebase"})
+        [comment] = self.github.comments_for(101)
+        markers = [line for line in comment["body"].splitlines() if line.startswith("<!--tauceti-")]
+        self.assertEqual(markers, [f"<!--tauceti-rebase:v1 {self.controller.inputs()[0]['head_sha']}-->"])
 
 
 class MissingSource(QueueFixture):
@@ -2148,6 +2383,9 @@ class MissingSource(QueueFixture):
         self.controller.set_setting("prepare_quiet_seconds", 0, "t")
         self.approve(101, {"TauCeti/Provider.lean": None, "TauCeti/Importer.lean": None})
         self.tick()
+        # A claimed preparation on the head's tip holds the batch; it needs a known-good tip (decision 174).
+        head = self.head()
+        self.controller.store.update("batches", {"id": head["id"]}, verified_tip=head["tip"])
         self.approve(102, {"TauCeti/Unrelated.lean": "module\ndef unrelated := 1\n"})
         self.tick()
         claim = self.controller.claim_task("preparer", "admin-worker")
@@ -2230,6 +2468,35 @@ class MissingSource(QueueFixture):
         self.assertEqual(self.states(101), ["landed"])
         self.assertEqual(len(self.github.comments_for(101)), 2, "the refusal and the landing")
 
+    def test_a_long_standing_refusal_is_handed_to_its_worker_and_still_rechecked(self):
+        self.approve(101, {"TauCeti/Consumer.lean": "module\nimport TauCeti.Later\n"})
+        self.tick(2)
+        self.assertTrue(self.refused(101))
+        head = next(r for r in self.controller.inputs() if r["number"] == 101)["head_sha"]
+        [refusal] = self.github.comments_for(101)
+        self.assertNotIn("<!--tauceti-rebase:v1", refusal["body"], "the recheck gets the first window")
+        self.assertNotIn("needs-rebase", self.github.labels.get(101, set()))
+        row = next(r for r in self.controller.inputs() if r["number"] == 101)
+        evidence = json.loads(row["evidence"])
+        # The grace period runs from the first refusal, which survives truncated selection history.
+        self.assertEqual(evidence["missing_source_first_refused"], evidence["merge_selection"][0]["at"])
+        evidence["merge_selection"] = [dict(evidence["merge_selection"][0], at=self.clock() + 10**6)]
+        self.controller.store.update("inputs", {"id": row["id"]}, evidence=json.dumps(evidence))
+        self.clock.advance(self.controller.setting("missing_source_handoff_seconds"))
+        self.tick(2)
+        handoffs = [c for c in self.github.comments_for(101) if c["body"].startswith("Merge-queue recovery for head")]
+        self.assertEqual(len(handoffs), 1)
+        self.assertIn(f"<!--tauceti-rebase:v1 {head}-->", handoffs[0]["body"].splitlines())
+        self.assertIn("imports `TauCeti.Later`, but no source provides it", handoffs[0]["body"])
+        self.assertIn("needs-rebase", self.github.labels[101])
+        self.assertEqual(self.controller.store.count("journal", {"kind": "missing-source-handoff"}), 1)
+        self.tick(2)
+        self.assertEqual(self.controller.store.count("journal", {"kind": "missing-source-handoff"}), 1, "once per head")
+        # The refusal is still watched: the provider landing re-admits the unchanged head.
+        self.repo.advance_main({"TauCeti/Later.lean": "module\ndef later := 1\n"})
+        self.tick()
+        self.assertEqual(self.states(101)[-1], "inserted")
+
     def test_removal_is_readmitted_once_main_drops_the_import(self):
         self.approve(101, {"TauCeti/Provider.lean": None})
         self.tick(2)
@@ -2299,6 +2566,89 @@ class MissingSource(QueueFixture):
         self.repo.advance_main({"TauCeti/Later.lean": "module\ndef later := 1\n"})
         self.tick()
         self.assertEqual(self.states(101), ["inserted"])
+
+    def renamed_in_an_old_open_batch(self):
+        """Batch A, open on the old base, renames Provider (and fixes its importer); `main` then gains
+        a second importer of the old module, as `main` and a batch drift apart in production."""
+        self.approve(100, {"TauCeti/Unrelated.lean": "module\ndef unrelated := 1\n"})
+        self.tick()
+        self.assertIsNotNone(self.head())
+        self.approve(
+            101,
+            {
+                "TauCeti/Provider.lean": None,
+                "TauCeti/Provider/Basic.lean": "module\ndef provider := 1\n",
+                "TauCeti/Importer.lean": "module\npublic import TauCeti.Provider.Basic\ndef importer := provider\n",
+            },
+        )
+        self.tick()
+        batch_a = self.open_batch()
+        self.assertEqual(self.states(101), ["inserted"])
+        self.repo.advance_main({"TauCeti/Definite.lean": "module\npublic import TauCeti.Provider\n"})
+        return batch_a
+
+    def test_a_gap_inherited_from_main_falls_through_to_the_next_open_batch(self):
+        batch_a = self.renamed_in_an_old_open_batch()
+        self.approve(102, {"TauCeti/Other.lean": "module\ndef other := 1\n"})
+        self.tick()
+        self.assertFalse(self.refused(102))
+        self.assertEqual(self.states(102), ["inserted"])
+        row = next(r for r in self.controller.inputs() if r["number"] == 102)
+        self.assertNotEqual(row["batch_id"], batch_a["id"])
+        batch_b = self.controller.store.row("batches", {"id": row["batch_id"]})
+        self.assertEqual(batch_b["base"], self.repo.main_sha(), "the next open batch is on the canonical commit")
+        self.assertEqual(self.controller.store.count("journal", {"kind": "probe-missing-source"}), 0)
+        [entry] = self.controller.store.journal_entries("probe-missing-source-inherited")
+        self.assertEqual(entry["batch_id"], batch_a["id"])
+        self.assertEqual(entry["detail"]["gaps"], [{"path": "TauCeti/Definite.lean", "module": "TauCeti.Provider"}])
+        self.assertEqual([r["pr"] for r in entry["detail"]["removed_by"]], [101], "the batch-mate is named")
+        self.assertEqual(self.controller.status()["counters"].get("missing_source_inherited"), 1)
+        self.tick()
+        self.assertEqual(self.github.comments_for(102), [])
+
+    def test_a_gap_of_its_own_is_still_refused_beside_an_inherited_one(self):
+        self.renamed_in_an_old_open_batch()
+        self.approve(102, {"TauCeti/Consumer.lean": "module\nimport TauCeti.Gone\n"})
+        self.tick()
+        self.assertTrue(self.refused(102))
+        [entry] = self.controller.store.journal_entries("probe-missing-source")
+        self.assertEqual(
+            entry["detail"]["gaps"], [{"path": "TauCeti/Consumer.lean", "module": "TauCeti.Gone", "changed": True}]
+        )
+        self.tick()
+        self.assertNotIn("Definite", self.github.comments_for(102)[0]["body"], "only its own gap is reported")
+
+    def test_a_pr_that_edits_the_inherited_importer_is_still_refused(self):
+        self.renamed_in_an_old_open_batch()
+        self.approve(102, {"TauCeti/Definite.lean": "module\npublic import TauCeti.Provider\ndef d := 1\n"})
+        self.tick()
+        self.assertTrue(self.refused(102))
+
+    def test_an_import_git_carries_across_a_rename_on_main_is_the_prs_own(self):
+        body = "".join(f"def d{i} := {i}\n" for i in range(20))
+        self.repo.advance_main({"TauCeti/Old.lean": "module\n" + body})
+        before = self.repo.main_sha()
+        self.repo.advance_main({"TauCeti/Old.lean": None, "TauCeti/New.lean": "module\n" + body})
+        self.approve(102, {"TauCeti/Old.lean": "module\nimport TauCeti.Gone\n" + body}, start=before)
+        self.tick()
+        self.assertTrue(self.refused(102))
+        [entry] = self.controller.store.journal_entries("probe-missing-source")
+        self.assertEqual([g["path"] for g in entry["detail"]["gaps"]], ["TauCeti/New.lean"])
+
+    def test_a_refusal_whose_gaps_are_all_inherited_is_readmitted(self):
+        self.renamed_in_an_old_open_batch()
+        # Refused as before probes told inherited gaps apart.
+        with patch.object(Controller, "_inherited_gaps", return_value=set()):
+            self.approve(102, {"TauCeti/Other.lean": "module\ndef other := 1\n"})
+            self.tick()
+        self.assertTrue(self.refused(102))
+        refused = next(r for r in self.controller.inputs() if r["number"] == 102)
+        self.controller._missing_source_signature = None  # as after a restart
+        self.tick()
+        row = next(r for r in self.controller.inputs() if r["number"] == 102)
+        self.assertEqual((row["id"], row["approved_at"]), (refused["id"], refused["approved_at"]))
+        self.assertEqual(row["state"], "inserted")
+        self.assertEqual(self.rechecks(), 1)
 
     def test_s25_gap_already_on_main_and_unavailable_scan_do_not_refuse(self):
         self.repo.advance_main({"TauCeti/Stale.lean": "module\nimport TauCeti.Gone\n"})
@@ -2501,15 +2851,22 @@ class Preparation(QueueFixture):
 
         return policy
 
-    def scenario(self, prepare):
-        """A head in CI and an open batch with one broken member behind it; returns the batch and the agent."""
+    def scenario(self, prepare, pre_rebased=None, head_verified=True):
+        """A head in CI and an open batch with one broken member behind it; returns the batch and the agent.
+        The pre-rebased chain is prepared with `prepare` unless `pre_rebased` says otherwise, and only
+        on a head tip that passed its own verification (`head_verified`, decision 174)."""
         self.controller.set_setting("prepare_open_batches", prepare, "t")
+        if pre_rebased is not None:
+            self.controller.set_setting("prepare_pre_rebased", pre_rebased, "t")
         self.controller.set_setting("prepare_min_members", 3, "t")
         self.controller.set_setting("repair_concurrency", 2, "t")  # room for one background claim
         self.github.ci_policy = self.broken_content_policy()
         self.approve(101, {"TauCeti/Pr101.lean": "head\n"})
         self.tick()
         self.assertEqual(self.controller.status()["head"]["stage"], "ci")
+        if head_verified:
+            head = self.head()
+            self.controller.store.update("batches", {"id": head["id"]}, verified_tip=head["tip"])
         for number in (201, 202, 203):
             body = "BROKEN\n" if number == 202 else f"{number}\n"
             self.approve(number, {f"TauCeti/Pr{number}.lean": body})
@@ -2575,6 +2932,22 @@ class Preparation(QueueFixture):
         self.drive_until_landed(batch, [agent])
         self.assertEqual(self.source_failures(batch), 1)
         self.assertEqual([t.kind for t in agent.tasks], ["repair"])
+
+    def test_the_next_batch_is_not_verified_on_a_head_tip_without_its_own_verification(self):
+        """Decision 174: preparation of the pre-rebased chain is on by default, but only on a head tip that
+        passed its own local verification. On a head no worker verified, the next batch is pre-rebased
+        but neither built nor repaired there; it seals from that pre-rebase, its own CI round on `main`
+        finds the broken member, and the head's repair fixes it."""
+        self.assertTrue(DEFAULT_SETTINGS["prepare_pre_rebased"])
+        batch, agent = self.scenario(prepare=True, head_verified=False)
+        self.tick()
+        self.assertIsNone(agent.claim(self.controller), "nothing is verified on the head's tip")
+        self.assertEqual(self.controller.store.row("batches", {"id": batch["id"]})["pre_rebase_state"], "clean")
+        self.assertIn("has not passed its own verification", self.controller._pre_rebased_prepare_blocked(batch))
+        self.drive_until_landed(batch, [agent])
+        self.assertEqual(self.source_failures(batch), 1, "found by its own CI round, as the head")
+        self.assertEqual([t.kind for t in agent.tasks], ["repair"])
+        self.assertEqual(self.repo.file_at(self.repo.main_sha(), "TauCeti/Pr202.lean"), "202\n")
 
     def test_insertion_during_preparation_goes_to_the_next_batch_and_the_head_task_comes_first(self):
         batch, agent = self.scenario(prepare=True)
@@ -3096,6 +3469,23 @@ class RepairOrReject(QueueFixture):
         self.assertEqual(seen, {101: (False, False), 102: (True, False)})
         self.assertEqual(adoption.provenance[f"{PROJECT}#102"], "withdrawn")
         return head
+
+    def test_a_labelled_member_removed_under_the_module_time_limit_is_withdrawn_not_anticipated(self):
+        from tauceti_queue import module_times
+
+        self.NOTE = module_times.MARKER + " `TauCeti.Other` took 900 s; a new module may take at most 300 s."
+        self.withdrawn_head()
+        row = {i["number"]: i for i in self.controller.inputs()}[102]
+        self.assertEqual((row["state"], row["reason"]), ("cancelled", "empty-commit"))
+        self.assertEqual(self.controller.store.journal_entries("problem-anticipated"), [])
+
+    def test_without_withdrawal_at_adoption_a_labelled_member_removed_under_the_limit_is_anticipated(self):
+        from tauceti_queue import module_times
+
+        self.controller.set_setting("withdraw_emptied_at_adoption", False, "t")
+        self.NOTE = module_times.MARKER + " `TauCeti.Other` took 900 s; a new module may take at most 300 s."
+        self.withdrawn_head()
+        self.assertEqual(len(self.controller.store.journal_entries("problem-anticipated")), 1)
 
     def test_a_labelled_member_the_agent_empties_is_withdrawn_and_not_closed_as_merged(self):
         head = self.withdrawn_head()
@@ -3752,7 +4142,8 @@ class PreRebase(QueueFixture):
 
 
 class PublishedBaseCache(QueueFixture):
-    """Staging is dispatched only on a base whose Lake cache is published (`_base_cache_ready`)."""
+    """A head on a base with no published Lake cache is dispatched at once, cold, and the dispatch is
+    journaled `dispatch-unpublished-base` with its reason (`_base_cache_ready`, decision 425)."""
 
     TOOLCHAIN = "leanprover/lean4:v4.36.0-rc2"
     MAPS = "https://cache.taucetiproject.org/revisions/TauCetiProject/TauCeti/tc/leanprover--lean4---v4.36.0-rc2/"
@@ -3785,36 +4176,59 @@ class PublishedBaseCache(QueueFixture):
         self.tick()
         self.assertEqual(len(self.github.dispatches), 1)
         self.assertEqual(self.probed, [self.MAPS + base + ".jsonl"])
-        self.assertEqual(self.journal("base-cache-wait"), [])
-        self.assertIsNone(self.controller.status()["head"]["base_cache_wait"])
+        self.assertEqual(self.journal("dispatch-unpublished-base"), [])
 
-    def test_unpublished_base_waits_then_dispatches_once_published(self):
+    def test_unpublished_base_dispatches_at_once_and_journals_the_reason(self):
         base = self.repo.main_sha()
         self.approve(101, {"TauCeti/A.lean": "a\n"})
         reasons = self.tick()
-        self.assertEqual(self.github.dispatches, [])
-        self.assertIn(f"head 1 waiting for base {base} cache to be published", " ".join(reasons))
-        status = self.controller.status()
-        self.assertEqual(status["head"]["stage"], "dispatch")
-        self.assertEqual(status["head"]["base_cache_wait"]["base"], base)
-        # A miss is remembered for `base_cache_recheck_seconds`: further passes neither probe nor journal.
-        self.clock.advance(60)
-        self.tick(3)
-        self.assertEqual(len(self.probed), 1)
-        self.assertEqual(self.github.dispatches, [])
-        self.assertEqual([e["detail"]["base"] for e in self.journal("base-cache-wait")], [base])
-        self.published.add(base)
-        self.clock.advance(60)
-        self.tick()
         self.assertEqual(len(self.github.dispatches), 1)
         self.assertEqual(self.github.dispatches[0]["client_payload"]["base_sha"], base)
-        [published] = self.journal("base-cache-published")
-        self.assertEqual(published["detail"]["revision"], base)
-        self.assertEqual(published["detail"]["waited_seconds"], 120)
-        self.assertIsNone(self.controller.status()["head"]["base_cache_wait"])
+        self.assertIn(f"head 1 dispatching on base {base} with no published Lake cache", " ".join(reasons))
+        [entry] = self.journal("dispatch-unpublished-base")
+        self.assertEqual(entry["batch_id"], 1)
+        self.assertEqual(entry["detail"]["base"], base)
+        self.assertIn("no published Lake map for the base itself", entry["detail"]["detail"])
+        self.assertIn("no wait for a published base", entry["detail"]["reason"])
+        self.assertNotIn("base_cache_wait", self.controller.status()["head"])
+        self.assertEqual(self.journal("base-cache-wait"), [])
+        self.assertEqual(self.notifier.messages, [])
         self.run_ci()
         self.tick(2)
         self.assertEqual(self.repo.main_sha(), self.controller.store.row("batches", {"id": 1})["tip"])
+
+    def test_a_miss_is_remembered_for_a_while_and_a_covering_map_for_good(self):
+        base = self.repo.main_sha()
+        self.approve(101, {"TauCeti/A.lean": "a\n"})
+        self.tick()
+        self.assertEqual(len(self.probed), 1)
+        head = self.head()
+        self.published.add(base)
+        # A retried dispatch on the same base within `BASE_CACHE_MISS_SECONDS` does not probe again.
+        self.assertTrue(self.controller._base_cache_ready(head, self.clock()))
+        self.assertEqual(len(self.probed), 1)
+        self.assertEqual(len(self.journal("dispatch-unpublished-base")), 2)
+        self.clock.advance(600)
+        self.assertTrue(self.controller._base_cache_ready(head, self.clock()))
+        self.clock.advance(600)
+        self.assertTrue(self.controller._base_cache_ready(head, self.clock()))
+        self.assertEqual(len(self.probed), 2, "a covered base is probed once")
+        self.assertEqual(len(self.journal("dispatch-unpublished-base")), 2)
+
+    def test_publication_turned_off_during_the_probe_holds_the_dispatch(self):
+        self.controller.set_setting("publication_enabled", False, "t")
+        self.approve(101, {"TauCeti/A.lean": "a\n"})
+        self.tick()
+        self.controller.set_setting("publication_enabled", True, "t")
+        head = self.head()
+
+        def probe(url):
+            self.controller.store.set_setting("publication_enabled", False, "t", self.clock())
+            return False
+
+        self.controller.revision_map_probe = probe
+        self.assertFalse(self.controller._base_cache_ready(head, self.clock()))
+        self.assertEqual(self.journal("dispatch-unpublished-base"), [])
 
     def test_base_differing_from_a_published_ancestor_outside_build_inputs_is_covered(self):
         published = self.repo.main_sha()
@@ -3828,17 +4242,18 @@ class PublishedBaseCache(QueueFixture):
         self.assertEqual(self.probed[-1], self.MAPS + published + ".jsonl")
         self.assertEqual(len(self.probed), 3)
 
-    def test_build_input_change_after_the_published_ancestor_waits(self):
+    def test_build_input_change_after_the_published_ancestor_dispatches_cold(self):
         published = self.repo.main_sha()
         self.published.add(published)
         lakefile = self.repo.advance_main({"lakefile.toml": 'name = "TauCeti"\n'}, "lakefile change")
         base = self.repo.advance_main({"README.md": "new\n"}, "harness change")
         self.approve(101, {"TauCeti/A.lean": "a\n"})
-        reasons = self.tick()
-        self.assertEqual(self.github.dispatches, [])
+        self.tick()
+        self.assertEqual(len(self.github.dispatches), 1)
         # The lakefile commit has the base's build inputs; the walk stops before the published commit.
         self.assertEqual(self.probed, [self.MAPS + base + ".jsonl", self.MAPS + lakefile + ".jsonl"])
-        self.assertIn("itself or its 1 first-parent ancestors with the same build inputs", " ".join(reasons))
+        [entry] = self.journal("dispatch-unpublished-base")
+        self.assertIn("itself or its 1 first-parent ancestors with the same build inputs", entry["detail"]["detail"])
 
     def test_lake_build_inputs(self):
         from tauceti_queue.controller import lake_build_input
@@ -3852,35 +4267,33 @@ class PublishedBaseCache(QueueFixture):
 
     def test_emergency_batch_dispatches_on_an_unpublished_base(self):
         base = self.repo.main_sha()
+        self.controller.set_setting("publication_enabled", False, "t")
         self.approve(101, {"TauCeti/A.lean": "a\n"})
         self.tick()
         self.assertEqual(self.github.dispatches, [])
         self.controller.store.update("batches", {"id": self.head()["id"]}, urgent=2)
+        self.controller.set_setting("publication_enabled", True, "t")
         self.tick()
         self.assertEqual(len(self.github.dispatches), 1)
         [exempt] = self.journal("dispatch-unpublished-base")
         self.assertEqual(exempt["detail"]["base"], base)
+        self.assertEqual(exempt["detail"]["reason"], "emergency batch")
 
-    def test_long_wait_alerts_once_and_a_new_base_is_journaled_again(self):
-        base = self.repo.main_sha()
-        self.approve(101, {"TauCeti/A.lean": "a\n"})
-        self.tick()
-        self.clock.advance(7200)
-        self.tick()
-        alerts = self.controller.status()["alerts"]
-        self.assertTrue(any(f"for base {base} cache to be published" in alert for alert in alerts), alerts)
-        self.clock.advance(600)
-        self.tick(2)
-        self.assertEqual(len(self.journal("base-cache-alert")), 1)
-        self.assertEqual(len(self.notifier.messages), 1)
-        self.assertIn(base, self.notifier.messages[0])
-        # Main advances while the head waits: the head is rebased and waits for the new base, journaled once.
-        moved = self.repo.advance_main({"TauCeti/Other.lean": "o\n"})
-        self.tick(2)
-        self.assertEqual(self.head()["base"], moved)
-        self.assertEqual([e["detail"]["base"] for e in self.journal("base-cache-wait")], [base, moved])
-        self.assertEqual(self.github.dispatches, [])
-        self.assertEqual(self.controller.status()["head"]["base_cache_wait"]["base"], moved)
+    def test_retired_wait_settings_are_accepted_and_ignored(self):
+        from tauceti_queue.controller import DEFAULT_SETTINGS
+
+        # A value stored before the settings were retired is never read and does not block an update.
+        self.controller.store.set_setting("base_cache_alert_seconds", 7200, "kim-em", self.clock())
+        self.controller.set_setting("lost_run_seconds", 7200, "t")
+        self.assertEqual(self.controller.effective_settings()["lost_run_seconds"], 7200)
+        self.assertNotIn("base_cache_alert_seconds", self.controller.status()["settings"])
+        self.controller.store.execute("DELETE FROM settings WHERE key=?", ("base_cache_alert_seconds",))
+        for key in ("base_cache_recheck_seconds", "base_cache_alert_seconds"):
+            self.assertNotIn(key, DEFAULT_SETTINGS)
+            self.assertNotIn(key, self.controller.set_setting(key, 7200, "t"))
+            self.assertFalse(self.controller.seed_setting(key, 120))
+            self.assertIsNone(self.controller.store.setting_record(key))
+        self.assertEqual([e for e in self.journal("setting") if e["detail"]["key"].startswith("base_cache")], [])
 
 
 class EmergencyLane(QueueFixture):
@@ -4209,6 +4622,135 @@ class EmergencyLane(QueueFixture):
         live = self.controller._emergency_batch()
         self.assertEqual([m["number"] for m in self.members(live)], [103])
 
+    def persistent_empty_allocations(self, number, reason_prefix):
+        """Three passes of a persistent probe failure allocate twice (the allocation and its one
+        immediate retry), then the request backs off: one journal entry, one alert, the reason in status."""
+        self.tick(3)
+        self.assertEqual(
+            [b["state"] for b in self.emergency_batches()], ["removed", "removed"], "no batch per pass any more"
+        )
+        row = self.controller.input_for(PROJECT, number)
+        self.assertEqual((row["state"], row["urgent"]), ("waiting", 2), "the request is kept")
+        status = self.controller.status()
+        [queued] = status["emergency"]["queued"]
+        retry = queued["retry"]
+        self.assertEqual(retry["failures"], 2)
+        self.assertTrue(retry["reason"].startswith(reason_prefix), retry)
+        self.assertEqual(retry["next_at"], self.clock() + 15)
+        self.assertEqual(len([a for a in status["alerts"] if f"emergency request #{number}" in a]), 1)
+        self.assertEqual(len(self.journal("emergency-backoff")), 1)
+        self.assertEqual(self.controller.store.count("outbox", {"kind": "progress-alert"}), 1)
+        # The backoff doubles; still one alert and one journal entry for the streak.
+        self.clock.advance(15)
+        self.tick(3)
+        self.assertEqual(len(self.emergency_batches()), 3)
+        retry = self.controller.status()["emergency"]["queued"][0]["retry"]
+        self.assertEqual((retry["failures"], retry["next_at"]), (3, self.clock() + 30))
+        self.clock.advance(30)
+        self.tick()
+        self.assertEqual(len(self.emergency_batches()), 4)
+        self.assertEqual(len(self.journal("emergency-backoff")), 1)
+        self.assertEqual(self.controller.store.count("outbox", {"kind": "progress-alert"}), 1)
+        self.assertEqual(len([e for e in self.journal("emergency-ended") if e["cause"] == "empty-allocation"]), 4)
+
+    def test_a_persistent_fetch_failure_backs_off_and_clears_once_inserted(self):
+        self.approve(101, {"A.lean": "a\n"})
+        self.tick()
+        self.approve(102, {"B.lean": "b\n"})
+        self.emergency(102)
+        with patch.object(self.controller, "_fetch_head", return_value=False):
+            self.persistent_empty_allocations(102, "error: accepted head")
+        # Capped at a few minutes.
+        for _ in range(8):
+            self.controller._record_emergency_retry(self.controller.input_for(PROJECT, 102), "test", self.clock())
+        retry = self.controller.status()["emergency"]["queued"][0]["retry"]
+        self.assertEqual(retry["next_at"], self.clock() + 300)
+        self.clock.advance(300)
+        self.tick()
+        live = self.controller._emergency_batch()
+        self.assertEqual([m["number"] for m in self.members(live)], [102])
+        evidence = json.loads(self.controller.input_for(PROJECT, 102)["evidence"])
+        self.assertNotIn("retry", evidence["emergency"])
+        self.assertEqual(len(self.journal("emergency-backoff-cleared")), 1)
+        self.assertFalse(any("emergency request #102" in a for a in self.controller.status()["alerts"]))
+
+    def test_a_persistent_insertion_check_refusal_backs_off(self):
+        self.approve(101, {"A.lean": "a\n"})
+        self.tick()
+        self.approve(102, {"B.lean": "b\n"})
+        self.emergency(102)
+        admission = types.SimpleNamespace(
+            is_current=lambda number, head: True,
+            insertion_check=lambda number, head: "unavailable: read failed",
+            withdraw=lambda number, head: None,
+            policy=types.SimpleNamespace(revision="policy"),
+            state=types.SimpleNamespace(summary=lambda: {}),
+        )
+        with patch.object(self.controller, "admission", admission):
+            self.persistent_empty_allocations(102, "admission-recheck")
+
+    def test_an_unhandled_probe_error_after_allocation_backs_off(self):
+        self.approve(101, {"A.lean": "a\n"})
+        self.tick()
+        self.approve(102, {"B.lean": "b\n"})
+        self.emergency(102)
+        with patch.object(self.controller, "_probe", side_effect=RuntimeError("probe crashed")):
+            for _ in range(5):
+                try:
+                    self.tick()
+                except RuntimeError:
+                    pass
+        # Allocation 1 crashes; the next pass ends it and allocates again (2), which crashes; the next
+        # ends that one and backs off; the remaining passes allocate nothing.
+        self.assertEqual(len(self.emergency_batches()), 2)
+        retry = self.controller.status()["emergency"]["queued"][0]["retry"]
+        self.assertEqual((retry["failures"], retry["reason"]), (2, "no member after the allocation"))
+        self.assertEqual(len(self.journal("emergency-backoff")), 1)
+
+    def test_a_persistent_singleton_replay_error_backs_off_and_serves_a_younger_request(self):
+        head, successor = self.running_head_with_successor()
+        self.approve(104, {"D.lean": "d\n"})
+        self.emergency(103)
+        self.emergency(104)
+        fetch = self.controller._fetch_head
+        with patch.object(
+            self.controller, "_fetch_head", side_effect=lambda number, sha: number != 103 and fetch(number, sha)
+        ):
+            self.tick(2)
+            self.assertEqual(len(self.journal("emergency-build-error")), 2, "one immediate retry")
+            self.tick(3)
+            self.assertEqual(len(self.journal("emergency-build-error")), 2, "then it backs off")
+            status = self.controller.status()
+            served = status["emergency"]["batch"]
+            self.assertEqual(served["number"], 104, "the younger request is served meanwhile")
+            [queued] = status["emergency"]["queued"]
+            self.assertEqual(queued["number"], 103)
+            self.assertTrue(queued["retry"]["reason"].startswith("emergency-build-error:"), queued)
+            self.assertEqual(self.controller.input_for(PROJECT, 103)["batch_id"], successor["id"])
+            self.assertEqual(len(self.journal("emergency-backoff")), 1)
+
+    def test_an_emergency_request_waits_for_admission_without_allocating(self):
+        self.approve(101, {"A.lean": "a\n"})
+        self.tick()
+        self.approve(102, {"B.lean": "b\n"})
+        self.emergency(102)
+        current = {"value": False}
+        admission = types.SimpleNamespace(
+            is_current=lambda number, head: current["value"] or number != 102,
+            insertion_check=lambda number, head: None,
+            withdraw=lambda number, head: None,
+            policy=types.SimpleNamespace(revision="policy"),
+            state=types.SimpleNamespace(summary=lambda: {}),
+        )
+        with patch.object(self.controller, "admission", admission):
+            reasons = self.tick(3)
+            self.assertEqual(self.emergency_batches(), [])
+            self.assertIn("emergency request #102 waits for admission to evaluate it", reasons)
+            current["value"] = True
+            self.tick()
+        live = self.controller._emergency_batch()
+        self.assertEqual([m["number"] for m in self.members(live)], [102])
+
     def test_crash_after_allocation_and_a_probe_refusal(self):
         self.approve(101, {"A.lean": "a\n"})
         self.tick()
@@ -4258,7 +4800,8 @@ class EmergencyLane(QueueFixture):
         self.tick()
         self.assertEqual(self.head()["urgent"], 2)
         self.assertEqual(len(self.github.dispatches), 1)
-        self.assertEqual(len(self.journal("dispatch-unpublished-base")), 1)
+        [entry] = self.journal("dispatch-unpublished-base")
+        self.assertEqual(entry["reason"], "emergency batch")
 
     def test_admin_reapproval_is_recorded_beside_the_original_evidence(self):
         head = self.github.create_pr(101, {"A.lean": "a\n"})
@@ -4321,7 +4864,9 @@ class EmergencyLane(QueueFixture):
         head, successor = self.running_head_with_successor()
         self.emergency(103)
         owner = self.controller.store.row("batches", {"id": successor["id"]})
-        mixed = types.SimpleNamespace(mode="admit", primary="github", supports_candidate=lambda base, tip: False)
+        mixed = types.SimpleNamespace(
+            mode="admit", primary="github", scope_violations=lambda base, tip, grants: ["outside the policy"]
+        )
 
         def singleton():
             nonlocal row
