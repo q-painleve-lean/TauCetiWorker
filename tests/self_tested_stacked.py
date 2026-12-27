@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A stacked PR labelled `self-tested` is review-ready without PR CI, like one on main."""
+"""Only PRs targeting main can use self-tested to start review before CI finishes."""
 
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
@@ -26,8 +26,9 @@ def pr(base, labels, rollup=()):
 
 for base in ("main", "codex/finite-field-surface-intersections"):
     labelled = pr(base, ("awaiting-dependency", "self-tested"))
-    assert labelled.self_tested and labelled.review_ready, base
-    # Still the author's declaration: without the label, a stacked PR waits for PR CI's build.
+    assert labelled.self_tested == (base == "main"), base
+    assert labelled.review_ready == (base == "main"), base
+    # Without the label both bases wait for a successful build.
     plain = pr(base, ("awaiting-dependency",))
     assert not plain.self_tested and not plain.review_ready, base
     built = pr(base, (), [{"context": "build", "state": "SUCCESS"}])
