@@ -35,8 +35,9 @@ class RoundContext:
     """Holds the per-worker round lock for the life of a round, runs cleanup on any exit, and routes
     SIGTERM→143 / SIGINT→130 through that cleanup (so a loop-sent SIGTERM still releases the lease)."""
 
-    def __init__(self, cfg: Config, *, record_activity=True):
+    def __init__(self, cfg: Config, *, record_activity=True, only=()):
         self.cfg = cfg
+        self.review_only = set(only) == {"review"}
         self.deadline = float(os.environ.get("TAUCETI_ROUND_DEADLINE") or (time.time() + ROUND_TIMEOUT))
         os.environ["TAUCETI_ROUND_DEADLINE"] = str(self.deadline)
         self._fd: int | None = None
@@ -100,7 +101,8 @@ class RoundContext:
                 request_cleanup(fallback=True, spacing=ROUND_REQUEST_SPACING)
             except Exception as error:
                 log(f"retention: cleanup request deferred: {error}")
-        if self.record_activity:
+        # Source-only reviews need no build reserve. Empty and mixed task lists can still build.
+        if self.record_activity and not self.review_only:
             from .cache_storage import admit
 
             try:
@@ -108,6 +110,7 @@ class RoundContext:
             except BaseException:
                 self._cleanup()
                 raise
+        if self.record_activity:
             from .activity import Round
 
             self.activity = Round(self.cfg.wid)

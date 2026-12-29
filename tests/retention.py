@@ -404,6 +404,23 @@ class Retention(unittest.TestCase):
                         pass
                 self.assertEqual(calls, [dict(live=live)])
 
+    def test_only_reviews_skip_build_disk_admission(self):
+        marker = activity.root() / f"critical-{self.state.stat().st_dev}.json"
+        with (
+            patch.object(retention.shutil, "disk_usage", return_value=shutil._ntuple_diskusage(1000, 990, 10)),
+            patch.object(retention, "request_cleanup"),
+        ):
+            with round_.RoundContext(self.cfg, only=["review"]) as ctx:
+                self.assertIsNotNone(ctx.activity)
+            self.assertFalse(marker.exists())
+            for only in ([], ["fix"], ["review", "fix"]):
+                with self.subTest(only=only), self.assertRaises(config.AdmissionUnavailable):
+                    with round_.RoundContext(self.cfg, only=only):
+                        self.fail("build-capable rounds must still wait")
+            self.assertTrue(marker.exists())
+            with round_.RoundContext(self.cfg, only=["review"]):
+                self.assertTrue(marker.exists(), "reviews must preserve the build wait state")
+
     def test_critical_space_recovers_independently_and_through_hysteresis(self):
         self.clock = time.time()
         cache = self.cache()
