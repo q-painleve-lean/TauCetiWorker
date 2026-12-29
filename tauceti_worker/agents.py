@@ -730,7 +730,7 @@ def scope_policy(labels=(), head_ref: str = "", *, bump: bool = False) -> str:
 
 
 def self_tested_guidance(policy: str) -> str:
-    from .self_tested_label import enabled, forgejo
+    from .self_tested_label import enabled, forgejo, github_project
     from .worker_sources import current
 
     if policy != "ordinary" or enabled():
@@ -765,9 +765,9 @@ def self_tested_guidance(policy: str) -> str:
     remove_fallback = (
         " (or post `-self-tested` as the PR author if you lack label permissions)" if comment_requests else ""
     )
-    return (
+    guidance = (
         "### Apply the self-tested label after verification\n"
-        "For an ordinary mathematics PR entirely under `TauCeti/`, after the final source changes "
+        "For an ordinary mathematics PR entirely under TauCeti/, after the final source changes "
         "successfully complete the local verification below (equivalent to "
         "`lake build --iofail && lake test && lake lint`). Wait for its successful exit; "
         "failed, incomplete, or outdated checks do not qualify. Reuse successful checks whose inputs "
@@ -788,6 +788,11 @@ def self_tested_guidance(policy: str) -> str:
         "After the round, the worker also applies the label to pushed heads with a successful complete "
         "matching verification receipt. Admission checks trusted-author and source-scope eligibility directly; reviews and all staging tests still run.\n\n"
     )
+    if project := github_project():
+        from tauceti_tools.templates import render
+
+        return render(guidance, project, qualified=True)
+    return guidance
 
 
 def description_command(pr) -> str:
