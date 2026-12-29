@@ -1754,7 +1754,7 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     ignore_quota = getattr(args, "ignore_quota", False)
     quota_cmd = getattr(args, "quota_cmd", None)
 
-    with RoundContext(cfg, record_activity=not dry) as ctx:  # one round per worker; cleanup + signals
+    with RoundContext(cfg, record_activity=not dry, only=only) as ctx:  # one round per worker; cleanup + signals
         # Lifecycle test hooks (no GitHub, no model, no mutation) — exercise lock / fd-leak / timeout.
         hb = os.environ.get("TAUCETI_TEST_HEARTBEAT")
         if hb:
