@@ -253,6 +253,9 @@ def files_under(root: Path):
     # These hash-addressed cache outputs are not compiler/distribution inputs;
     # other workers can populate them while this build is being verified.
     cache = root / "lake/cache" if (root / "bin/lean").is_file() else None
+    # file_record follows the lean-pressure wrapper's lake symlink in a new walk.
+    if root.name == "lake" and root.is_symlink() and (root.parent / "bin/lean").is_file():
+        cache = root / "cache"
     for directory, dirs, files in os.walk(root, followlinks=False):
         dirs[:] = sorted(d for d in dirs if d not in {".git", ".lake", "__pycache__"} and Path(directory) / d != cache)
         for name in sorted(files + [d for d in dirs if (Path(directory) / d).is_symlink()]):

@@ -447,6 +447,19 @@ print('imports timing 1ms; duplicates timing 2ms; axioms timing 3ms', flush=True
         self.assertEqual(result["status"], "success", result.get("error"))
         self.assertTrue((self.prefix / "lake/cache/artifacts/0123456789abcdef.ltar").is_file())
 
+    def test_linked_lake_skips_generated_cache_but_tracks_other_files(self):
+        # tauceti-lean exposes the toolchain's lake directory through a symlink.
+        lake = self.home / "original" / "lake"
+        write(lake, "input", "before")
+        (lake / "cache").mkdir()
+        (self.prefix / "lake").symlink_to(lake, target_is_directory=True)
+        os.environ["FIXTURE_MODE"] = "toolchain-generated-cache"
+        result = self.verify(stage="build")
+        self.assertEqual(result["status"], "success", result.get("error"))
+        self.assertIn("reused_from", self.verify(stage="build")["phases"]["build"])
+        write(lake, "input", "after")
+        self.assertNotIn("reused_from", self.verify(stage="build")["phases"]["build"])
+
     def test_toolchain_library_changes_are_still_rejected(self):
         write(self.prefix, "lib/lean/Init.olean", "original compiler input")
         os.environ["FIXTURE_MODE"] = "toolchain-library-mutation"
