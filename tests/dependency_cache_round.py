@@ -14,6 +14,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 # isort: split
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -106,6 +107,30 @@ class DependencyCache(unittest.TestCase):
             with self.assertRaises(StopLaunch):
                 agents.run_agent_host(self.root, "task", "codex", self.root / "logs")
         return captured[0]
+
+    def test_optional_project_restore_preserves_upstreams_on_miss_or_timeout(self):
+        env = {"LAKE_CACHE_DIR": str(self.root / ".lake/cache"), "LAKE_ARTIFACT_CACHE": "true"}
+        original = dict(env)
+        with (
+            patch.object(agents, "TAUCETI", "q-painleve-lean/QPainleve"),
+            patch.dict(os.environ, {"QPAINLEVE_R2_READ": "1"}),
+            patch.object(agents, "_cache_fetch") as get,
+        ):
+            for outcome in (0, 1, subprocess.TimeoutExpired("lake", 180)):
+                get.reset_mock()
+                get.side_effect = [outcome]
+                agents._fetch_qpainleve_cache(self.root, env, self.root / "logs", ("view",))
+                get.assert_called_once()
+                command, _, child, _, timeout = get.call_args.args
+                self.assertEqual(command[:4], ["view", "lake", "cache", "get"])
+                self.assertIn("--max-revs=8", command)
+                self.assertEqual(timeout, 180)
+                self.assertIn("LAKE_CONFIG", child)
+                self.assertEqual(env, original)
+            get.reset_mock()
+            os.environ["QPAINLEVE_R2_READ"] = "0"
+            agents._fetch_qpainleve_cache(self.root, env, self.root / "logs")
+            get.assert_not_called()
 
     def test_every_round_is_told_never_to_build_tauceti(self):
         text = self.prompt(UPSTREAMS)
