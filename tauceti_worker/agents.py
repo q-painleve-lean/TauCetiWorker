@@ -2059,6 +2059,47 @@ def _fetch_dependency_caches(cwd: Path, env: dict, logdir: Path, prefix=()) -> N
     log("host build caches: pinned upstreams' outputs restored from their public caches")
 
 
+def _fetch_qpainleve_cache(cwd: Path, env: dict, logdir: Path, prefix=()) -> None:
+    """Optional host-only restore after the mandatory upstream caches, never in CI."""
+    if TAUCETI != "q-painleve-lean/QPainleve" or os.environ.get("QPAINLEVE_R2_READ") != "1":
+        return
+    if not env.get("LAKE_CACHE_DIR") or env.get("LAKE_ARTIFACT_CACHE") != "true":
+        return
+    url = "https://qpainleve-cache-reader.ymizuno-lean-cache.workers.dev"
+    try:
+        logdir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="qpainleve-reader-") as tmp:
+            config = Path(tmp) / "lake.toml"
+            config.write_text(
+                '[[cache.service]]\nname = "qpainleve"\nkind = "s3"\n'
+                f'artifactEndpoint = "{url}/artifacts"\nrevisionEndpoint = "{url}/revisions"\n'
+            )
+            with (logdir / "qpainleve-cache.log").open("ab") as output:
+                rc = _cache_fetch(
+                    [
+                        *prefix,
+                        "lake",
+                        "cache",
+                        "get",
+                        "--service",
+                        "qpainleve",
+                        "--repo",
+                        TAUCETI,
+                        "--max-revs=8",
+                        "--max-transfers=8",
+                    ],
+                    cwd,
+                    {**env, "LAKE_CONFIG": str(config)},
+                    output,
+                    180,
+                )
+            if rc == 0:
+                return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    log("QPainleve cache unavailable; building missing project modules locally")
+
+
 def _shared_mathlib_unavailable(error: Exception, logdir: Path) -> BuildCacheUnavailable:
     """The round's deferral for a shared Mathlib outage, with its detail in shared-mathlib-prepare.log.
 
@@ -2105,6 +2146,7 @@ def _host_build_cache_context(cwd: Path, env: dict, logdir: Path, mathlib_view):
                 try:
                     restore()
                     _fetch_dependency_caches(cwd, env, logdir, prefix or ())
+                    _fetch_qpainleve_cache(cwd, env, logdir, prefix or ())
                     yield prefix
                 finally:
                     env.pop("TAUCETI_SHARED_MATHLIB_VIEW", None)
