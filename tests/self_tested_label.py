@@ -12,6 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tauceti_worker.self_tested_label as stl  # noqa: E402
@@ -433,5 +434,55 @@ with tempfile.TemporaryDirectory() as tmp:
 
 # A round that pushed nothing reports nothing.
 check("no pushes", stl.round_pushes(SimpleNamespace(pr=9, progress={"head": "x"})), [])
+
+# A downstream uses the saved project, even when the repository and module names differ.
+with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TAUCETI_SELF_TESTED="1", XDG_STATE_HOME=tmp):
+    from tauceti_tools.project import bootstrap_qualified
+
+    from tauceti_worker.agents import self_tested_guidance
+
+    config = Path(tmp) / "tauceti.toml"
+    config.write_text(
+        'schema_version = 1\n[repositories]\ncontent = "org/Library"\nroadmap = "org/Plans"\n'
+        '[lean]\nroots = ["Example.Geometry"]\n'
+    )
+    bootstrap_qualified(["--conf", str(config)])
+    config.unlink()  # The worker must keep using the startup snapshot.
+    root, base, _ = checkout(tmp)
+    git(root, "remote", "set-url", "origin", "https://github.com/org/Library.git")
+    git(root, "switch", "-q", "--detach", base)
+    state = Path(tmp) / "state"
+    gh = FakeGitHub([])
+    gh.repo = "org/Library"
+    w = SimpleNamespace(gh=gh, cfg=SimpleNamespace(checkout=root, state=state))
+
+    def publish(path, stage):
+        source = root / path
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("example : True := trivial\n")
+        git(root, "add", path)
+        git(root, "commit", "-qm", "module")
+        head = git(root, "rev-parse", "HEAD")
+        gh.pulls = [pull(head)]
+        write_receipt(state, root, base)
+        return stl.label_push(w, stage, 9, head, time.time() - 5)
+
+    check("different worker repository", bool(stl.enabled()), True)
+    with patch("tauceti_worker.worker_sources.repository_url", return_value="https://github.com/org/Library"):
+        check("configured GitHub project", stl.enabled(), "")
+        guidance = self_tested_guidance("ordinary")
+        check("label commands use the configured repo", "--repo org/Library --add-label self-tested" in guidance, True)
+        check("guidance uses the configured root", "Example/Geometry/" in guidance and "TauCeti" not in guidance, True)
+        for module, stage in (("A", "fix"), ("B", "fix-ci")):
+            result = publish(f"Example/Geometry/{module}.lean", stage)
+            check(f"project {stage} verified", result, lambda s: s.startswith("labelled"))
+        check("both repairs labelled", gh.labelled, 2)
+        gh.repo = "other/Library"
+        actual_head = git(root, "rev-parse", "HEAD")
+        check("wrong client", stl.label_push(w, "fix", 9, actual_head, 0), lambda s: "repository differs" in s)
+        gh.repo = "org/Library"
+        result = publish("Example/GeometryExtra/Wrong.lean", "fix")
+        check("outside the configured root", result, lambda s: "outside Example/Geometry/" in s)
+        check("no extra labels", gh.labelled, 2)
 
 sys.exit(1 if failures else 0)

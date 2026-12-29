@@ -3,9 +3,9 @@
 Once a host round's agent has exited, the
 worker labels each head the round published through git-safe-push itself, but only when:
 
-- the self-tested route is enabled (`TAUCETI_SELF_TESTED=1`) for TauCetiProject/TauCeti;
+- the self-tested route is enabled (`TAUCETI_SELF_TESTED=1`) for the selected project;
 - the selected forge still reports the pushed commit as the PR head;
-- the change is ordinary mathematics entirely under `TauCeti/` (no pin, lakefile or other
+- the change is ordinary mathematics entirely under the Lean root (no pin, lakefile or other
   infrastructure change; no full-lint or lint-repair request, label or branch); and
 - this round left a successful, complete `tauceti-verify` receipt (every stage, policy
   `ordinary`) whose recorded sources are exactly the pushed commit's tree.
@@ -26,18 +26,32 @@ import os
 import subprocess
 from pathlib import Path
 
+from tauceti_tools.forge import GITHUB
+from tauceti_tools.project import Project, active
+
 from .bump_attestation import LABEL
 from .verification import SCHEMA, STAGES, digest
 from .verification_scope import git, local_main
 
 
+def github_project() -> Project | None:
+    """Use the worker's startup snapshot, never a configuration read from the PR."""
+    from .worker_sources import current
+
+    return active() if current() is None else None
+
+
 def enabled() -> str:
     """Why the worker must not label anything, or "" when the self-tested route is on."""
-    from .worker_sources import canonical_mathematics_source
+    from .worker_sources import canonical_mathematics_source, repository_url
 
     if os.environ.get("TAUCETI_SELF_TESTED", "0") != "1":
         return "TAUCETI_SELF_TESTED is not 1"
-    if not canonical_mathematics_source():
+    if project := github_project():
+        repo = project.repository_ref("content")
+        if repo.forge != GITHUB or not repo.matches_remote(repository_url()):
+            return "repository does not match the configured GitHub project"
+    elif not canonical_mathematics_source():
         return "repository is not TauCetiProject/TauCeti"
     return ""
 
@@ -256,6 +270,9 @@ def label_push(w, stage: str, pr: int, commit: str, since: float) -> str:
         return f"not eligible ({why})"
     if stage == "lint-repair":
         return "not eligible (lint-repair round)"
+    project = github_project()
+    if project and w.gh.repo.casefold() != project.repository_ref("content").name.casefold():
+        return "not eligible (PR repository differs from the configured project)"
     live = w.gh.live_pull(pr)
     if not live:
         return "not eligible (PR unreadable)"
@@ -272,9 +289,11 @@ def label_push(w, stage: str, pr: int, commit: str, since: float) -> str:
         changed = _changed_paths(checkout, local_main(checkout), commit)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         return f"not eligible (changed paths unreadable: {error})"
-    if not allowed_paths(changed):
-        outside = next((p for p in changed if not p.startswith("TauCeti/")), "no changed paths")
-        return f"not eligible (changes outside TauCeti/: {outside})"
+    # Match the primary Lean root used by local verification.
+    prefix = project.roots[0].replace(".", "/") + "/" if project else "TauCeti/"
+    if not allowed_paths(changed, prefix=prefix):
+        outside = next((p for p in changed if not allowed_paths([p], prefix=prefix)), "no changed paths")
+        return f"not eligible (changes outside {prefix}: {outside})"
     # Receipt discovery takes a while; never label a head that moved meanwhile.
     if why := _live_reason(w.gh.live_pull(pr), commit):
         return f"not eligible ({why})"
