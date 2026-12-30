@@ -9,7 +9,7 @@ description = "Autonomous worker for the TauCetiProject/TauCeti Lean library"
 requires-python = ">=3.11"
 dependencies = [
     "tauceti-review @ git+https://github.com/TauCetiProject/TauCetiReview@692f602ea622a137a6371c6aa6e392e020343503",
-    "tauceti-tools @ git+https://github.com/q-painleve-lean/TauCetiTools@96453fcac4be24d13c0fe4b094d7cb262a5eba50",
+    "tauceti-tools @ git+https://github.com/q-painleve-lean/TauCetiTools@e211faae7711d2a9686f5d5b9cfedc06f5e322b6",
     "rich>=13",
     "textual>=8,<9",
     "psutil>=7; sys_platform == 'darwin'",
@@ -20,7 +20,7 @@ dependencies = [
 # The worker, its CI and QPainleve workflows use the same downstream Tools revision.
 # The CI pin check also covers the source launcher and uv's transitive dependency override.
 [tool.tauceti-ci]
-tools-rev = "96453fcac4be24d13c0fe4b094d7cb262a5eba50"
+tools-rev = "e211faae7711d2a9686f5d5b9cfedc06f5e322b6"
 
 [project.scripts]
 tauceti = "tauceti_worker.cli:cli_main"
@@ -67,4 +67,4 @@ ignore = ["E501", "UP031"]
 [tool.uv]
 # QPainleve downstream: tauceti-review also requires upstream Tools; resolve every requirement
 # to the q-painleve-lean fork (see DOWNSTREAM.md).
-override-dependencies = ["tauceti-tools @ git+https://github.com/q-painleve-lean/TauCetiTools@96453fcac4be24d13c0fe4b094d7cb262a5eba50"]
+override-dependencies = ["tauceti-tools @ git+https://github.com/q-painleve-lean/TauCetiTools@e211faae7711d2a9686f5d5b9cfedc06f5e322b6"]

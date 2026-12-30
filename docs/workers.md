@@ -364,7 +364,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | --- | --- | --- | --- |
 | `id` | string | required | `[a-z0-9-]+`, at most 40 characters; namespaces the worker's state, checkout, review store, and logs |
 | `enabled` | bool | `true` | Desired running state. `false` stops the worker without forgetting it |
-| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `deepseek`, or `minimax` |
+| `agent` | string | `"auto"` | `auto`, `codex`, `claude`, `agy`, `kiro`, `grok`, `deepseek`, or `minimax`. `grok` only authors, on the host: list the phases in `only`, without `review` |
 | `github_account` | string | unset | GitHub login to select and verify for this worker. Independent of the agent account; changing it restarts the worker. Requires that account's stored gh credential or a matching environment token. A wrong login or a suspended account is an [identity halt](#identity-halt); a rejected credential is a wait that ends once it is fixed |
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
@@ -386,10 +386,12 @@ other top-level key is an error, as is any unrecognized field inside a
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
+| `own_branches` | string | unset | Regular expression searched in a pull request's head branch name. When set, `rebase`, `fix`, `fix-ci`, `bump`, and `lint-repair` take only matching pull requests, and `max_open_prs` counts only this account's matching ones; reviews are unaffected, but automatic closure takes only matching pull requests. For an account that several operators share: roadmap branches end in `-<worker id>`, so `-(alpha\|beta)$` selects the work of the workers `alpha` and `beta`. Rejected by `apply --check` if malformed |
+| `full_quality` | bool | unset | Whether agents run every quality-pass check of the PR template. `true`: all five, even when the manager's environment or `env` sets `TAUCETI_FULL_QUALITY=0` (the worker is launched with `--full-quality`). `false`: only Q1, Q2 and Q5 run, and each other line reads `declined — not run` (`--not-full-quality`). Unset: as that environment says, which means all five when it is unset too. `tauceti workers` keeps an explicit value as written |
 | `reactions` | bool | `true` | Whether a contest re-review is claimed with a 👀 on GitHub as well as in the shared GitHub state directory; `false` keeps the claim only in that directory (`--no-reactions`); no effect on a Forgejo source, which coordinates with Git leases |
 | `source` | string | unset | Supplementary repository directory or URL. Requires `roadmap` in `only` and a non-empty `roadmap_only` |
 | `author_model` | string | unset | Exact authoring model. Requires an `agent` other than `auto` |
-| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, or Kiro. Requires an explicit `agent` |
+| `author_effort` | string | unset | Authoring reasoning effort for Codex, Claude, Antigravity, Kiro, or Grok. Requires an explicit `agent` |
 | `pace` | string | unset | Pacing curve as `time%:budget%` points, for example `0:10,50:70,90:90`; rejected by `apply --check` if malformed |
 | `pace_claude`, `pace_codex`, `pace_agy` | string | unset | Pacing curve for that provider's windows only, in the form `pace` takes and checked the same way. A provider without one follows `pace` |
 | `stream` | bool | `false` | Keep the agent transcript in the console log instead of a separate file |
@@ -416,11 +418,12 @@ killing it; disabling or removing a worker stops it at once.
 ### Identity halt
 
 Each selected source with a configured identity is asked which account its
-credential belongs to before the loop starts and once at the start of every
-round, one request each time: GitHub's `GET /user` for a worker with
-`github_account`, and the Forgejo source's `GET /api/v1/user` for a worker with
-`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment. `workers.toml`
-has no source selection yet, so a managed worker is checked on GitHub only.
+credential belongs to before the loop starts and at the start of every round.
+A worker with `github_account` sends GitHub `GET /user`; round starts with the
+same credential on one host share an answer for five minutes. A worker with
+`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment sends the Forgejo
+source `GET /api/v1/user` each time. `workers.toml` has no source selection
+yet, so a managed worker is checked on GitHub only.
 Two answers stop the worker until a person intervenes:
 
 | Reason | GitHub's answer | Forgejo's answer |
@@ -772,12 +775,19 @@ relinking to the between-rounds pass. Where no such pass will follow (it is turn
 round did not take the build-tree lock), the round relinks what its agent built itself
 (`TAUCETI_RELINK_BUDGET_S`, default 180 s). The full pass,
 which also sweeps the worker's private Lake store and deletes setup files, runs between rounds in a
-child of the worker's loop, on the `.lake` the round left (in place, or parked beside a removed per-round worktree). It
+child of the worker's loop, on the `.lake` the round left (in place, or parked beside a removed per-round worktree).
+A single round (`tauceti work` without `--loop`) starts the same child as its last act, detached
+from the terminal, and exits; the child writes to the worker's log and goes on using the disk until
+it is done, its time is up or the worker's next round stops it. In a container, or a systemd unit
+that stops what its main process leaves behind, it ends with the round. After three round ends in a
+row whose pass was stopped, killed or shared nothing, the next round end relinks before it exits; a
+pass that ran its time and shared some files counts as run, even if files are left. The child
 runs at `nice` 10 for at most `TAUCETI_BACKGROUND_RELINK_BUDGET_S` (default 900 s) and resumes from
 its cursor next time. It holds `<state>/build-tree.lock` while it works. The next round takes that
 lock before it prepares any checkout: it asks the pass to stop at its next file, and kills it after
 20 s. Retention takes the same lock before deleting the worker's caches.
-`TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass.
+`TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass,
+which a single round then waits for before it exits.
 It runs only on Linux. A round marks its tree in use (`.lake/.tauceti-round-in-progress`) before
 its agent starts, and its round-end pass clears the mark once the agent's processes are gone. A
 round that is killed, or whose agent's cleanup is incomplete, leaves the mark: no between-rounds
@@ -985,6 +995,7 @@ entry with `enabled = true`.
 | `--anthropic-api-key-file PATH` | `anthropic_api_key_file` |
 | `--ignore-quota` | `ignore_quota`; use with an explicit subscription agent |
 | `--auto-refresh` | `auto_refresh` |
+| `--full-quality`, `--not-full-quality` | `full_quality` (`true`, `false`); neither leaves it unset |
 | `--roadmap-only AREA` | `roadmap_only` |
 | `--roadmap-skip AREAS` | `roadmap_skip`, as a comma-separated list |
 | `--all-roadmaps`, `--no-all-roadmaps` | `all_roadmaps` (`true`, `false`); neither leaves it unset |
@@ -995,15 +1006,15 @@ entry with `enabled = true`.
 | `--extra-roadmap-prompt TEXT` | `extra_roadmap_prompt` |
 | `--source PATH_OR_URL` | `source`; also requires `roadmap` in `--only` and a non-empty `--roadmap-only` |
 | `--author-model MODEL` | `author_model` |
-| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, or Kiro only |
+| `--author-effort EFFORT` | `author_effort`; Codex, Claude, Antigravity, Kiro, or Grok only |
 | `--pace CURVE` | `pace` |
 | `--pace-claude CURVE`, `--pace-codex CURVE`, `--pace-agy CURVE` | `pace_claude`, `pace_codex`, `pace_agy` |
 | `--stream` | `stream` |
 | `--isolate-home` | `isolate_home`; useful when the id is `default` |
 
-`add` cannot set `roadmap_extra_identities`, `respect_claims`, `reactions`,
-or `restart`, and always writes `enabled = true`. Use `workers edit` for
-those.
+`add` cannot set `roadmap_extra_identities`, `respect_claims`, `own_branches`,
+`reactions`, the `progress_*` keys, or `restart`, and always writes
+`enabled = true`. Use `workers edit` for those.
 
 ## Actions
 
@@ -1240,8 +1251,9 @@ What an isolated worker inherits is the credential, not your configuration. Its
 `.claude` directory gets a `settings.json` of its own, no `CLAUDE.md`, and only
 the one `pi` skill the worker itself dispatches through, so a round behaves the
 same whoever ran it and your personal instructions cannot contradict the task
-prompt. Edit that generated `settings.json` in place to tune a worker; it is
-written once and never overwritten. `TAUCETI_INHERIT_CLAUDE_CONFIG=1` restores
+prompt. It also turns off Claude Code's own PR and commit sign-off, because the
+task prompts give one that names the model. Edit that generated `settings.json`
+in place to tune a worker; an edited file is never overwritten. `TAUCETI_INHERIT_CLAUDE_CONFIG=1` restores
 the previous behaviour of sharing your own `CLAUDE.md`, settings, and skills,
 including on a worker already seeded the clean way; a `settings.json` you have
 edited is kept rather than replaced.

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .constants import MAX_OPEN_PRS, ROADMAP, ROADMAP_DIR, TAUCETI
+from .constants import MAX_OPEN_PRS, PROGRESS_MAX_OPEN, ROADMAP, ROADMAP_DIR, TAUCETI
 from .paths import HERE, legacy_data_root
 
 _SCP_GIT_URL_RE = re.compile(r"^[^/@\s]+@[^:\s]+:.+$")
@@ -114,6 +114,36 @@ def roadmap_skip() -> list[str]:
     return sorted({tok for tok in (t.strip() for t in raw.split(",")) if tok})
 
 
+PROGRESS_STRATEGIES = ("threshold",)
+
+
+def progress_strategy() -> str | None:
+    """How the progress phase finds a report to write, read live from TAUCETI_PROGRESS_STRATEGY so
+    --progress-strategy is inherited by loop children. None when unset or blank: TauCetiProgress's
+    `due` check and default plan. The CLI and workers.toml reject any other name than those in
+    PROGRESS_STRATEGIES; this reader never raises, because the survey calls it."""
+    return os.environ.get("TAUCETI_PROGRESS_STRATEGY", "").strip() or None
+
+
+def validate_progress_strategy(value: str) -> str:
+    if value not in PROGRESS_STRATEGIES:
+        raise ValueError(f"must be one of: {', '.join(PROGRESS_STRATEGIES)}")
+    return value
+
+
+def progress_max_open() -> int:
+    """Under the threshold strategy, how many of the account's progress reports may be open in the
+    roadmap repository before the worker stops planning another."""
+    return positive_integer(os.environ.get("TAUCETI_PROGRESS_MAX_OPEN", PROGRESS_MAX_OPEN))
+
+
+def progress_skip() -> list[str]:
+    """Roadmap areas the progress phase never reports on, from TAUCETI_PROGRESS_SKIP; parsed as
+    roadmap_skip() parses its list."""
+    raw = os.environ.get("TAUCETI_PROGRESS_SKIP", "")
+    return sorted({tok for tok in (t.strip() for t in raw.split(",")) if tok})
+
+
 def all_roadmaps() -> bool:
     """Whether a roadmap round that chooses its own area chooses among every roadmap rather than only
     the core ones (`--all-roadmaps`), read live from TAUCETI_ALL_ROADMAPS so loop children inherit it."""
@@ -205,6 +235,14 @@ def respect_claims() -> bool:
     return os.environ.get("TAUCETI_RESPECT_CLAIMS", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
+def own_branches() -> re.Pattern[str] | None:
+    """The head branches whose pull requests this worker maintains and counts as open work, as a
+    regular expression searched in the branch name. Read live from TAUCETI_OWN_BRANCHES so
+    --own-branches is inherited by loop children. None when unset or blank: every branch."""
+    raw = os.environ.get("TAUCETI_OWN_BRANCHES", "")
+    return re.compile(raw) if raw else None
+
+
 def _switch(name: str, env=None) -> bool:
     return (os.environ if env is None else env).get(name, "true").strip().lower() not in ("0", "false", "no", "off")
 
@@ -214,6 +252,12 @@ def reactions_enabled(env=None) -> bool:
     shared GitHub state directory. On by default; read live from TAUCETI_REACTIONS so --no-reactions
     (which sets it to 0) is inherited by loop children."""
     return _switch("TAUCETI_REACTIONS", env)
+
+
+def full_quality() -> bool:
+    """Whether agents run every check of the PR template's quality pass. On by default; read live from
+    TAUCETI_FULL_QUALITY so --not-full-quality (which sets it to 0) is inherited by loop children."""
+    return _switch("TAUCETI_FULL_QUALITY")
 
 
 def roadmap_report_label() -> str | None:
@@ -592,9 +636,10 @@ class NoEligibleTarget(NoProgress):
 
 
 class TargetsPassedOver(NoProgress):
-    """Every candidate a target-list round tried within its bounded scan is claimed by another worker
-    or has landed. Not NoEligibleTarget: the list may still hold items past the tries, and a landing
-    can unlock dependents the scan never saw. Its message names where the next round's scan starts."""
+    """Every candidate a target-list round tried within its bounded scan is claimed by another worker,
+    has landed or needs an item no longer done. Not NoEligibleTarget: the list may still hold items past
+    the tries, and a landing can unlock dependents the scan never saw. Its message names where the
+    next round's scan starts."""
 
 
 class ReviewSourceUnavailable(NoProgress):

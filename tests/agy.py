@@ -138,12 +138,47 @@ with tempfile.TemporaryDirectory() as d:
     with patch.dict(os.environ, {"TAUCETI_AGY_CMD": str(fake_agy)}):
         ok_prof = agents.validate_agy_model_access(cfg, p)
         check("validate_agy_model_access accepts listed model", ok_prof.model == "gemini-pro-orchestrator-neon")
+        check(
+            "default agy profile carries Neon/Helium fallback chain",
+            p.fallback_models == ("gemini-4-neon-high", "gemini-helium-high"),
+        )
         bad_prof = tc.resolve_authoring_profile("agy", cli_model="gemini-missing-model")
         try:
             agents.validate_agy_model_access(cfg, bad_prof)
             check("validate_agy_model_access rejects missing model", False)
         except tc.NoProgress as e:
             check("validate_agy_model_access rejects missing model", "gemini-missing-model" in str(e))
+
+    neon_only = Path(d) / "agy-neon"
+    neon_only.write_text(
+        "#!/bin/sh\nprintf 'gemini-4-neon-high  Gemini Neon (High)\\ngemini-helium-high  Gemini Helium (High)\\n'\n"
+    )
+    neon_only.chmod(0o755)
+    with patch.dict(os.environ, {"TAUCETI_AGY_CMD": str(neon_only)}):
+        fb_neon = agents.validate_agy_model_access(cfg, p)
+        check(
+            "default agy falls back to gemini-4-neon-high",
+            (fb_neon.model, fb_neon.model_source) == ("gemini-4-neon-high", "subscription fallback"),
+        )
+
+    helium_only = Path(d) / "agy-helium"
+    helium_only.write_text(
+        "#!/bin/sh\n"
+        "printf 'gemini-helium-high  Gemini Helium (High)\\ngemini-4-hydrogen-high  Gemini Hydrogen (High)\\n'\n"
+    )
+    helium_only.chmod(0o755)
+    with patch.dict(os.environ, {"TAUCETI_AGY_CMD": str(helium_only)}):
+        fb_helium = agents.validate_agy_model_access(cfg, p)
+        check(
+            "default agy falls back to gemini-helium-high",
+            (fb_helium.model, fb_helium.model_source) == ("gemini-helium-high", "subscription fallback"),
+        )
+        pinned_neon = tc.resolve_authoring_profile("agy", cli_model="gemini-pro-orchestrator-neon")
+        try:
+            agents.validate_agy_model_access(cfg, pinned_neon)
+            check("explicit agy pin does not fall back to Helium", False)
+        except tc.NoProgress as e:
+            check("explicit agy pin does not fall back to Helium", "gemini-pro-orchestrator-neon" in str(e))
 
 
 # 3. Process env, isolate_home, mirror_creds, & launch argv / resume / stream-json stdin
@@ -1750,6 +1785,163 @@ with tempfile.TemporaryDirectory() as d:
         check(
             "_agy_keyring_token decodes legacy go-keyring-encoded hex wrapper", agents._agy_keyring_token() == raw_tok
         )
+
+    # agy 1.6's unified sign-in stores its token under username antigravity-unified; a legacy
+    # sign-in under antigravity. The source home's ~/.gemini/antigravity-unified-session flag
+    # decides which entry is tried first.
+    legacy_tok = json.dumps({"token": {"access_token": "legacy-tok", "refresh_token": "legacy-rt"}})
+    unified_tok = json.dumps({"token": {"access_token": "unified-tok", "refresh_token": "unified-rt"}})
+
+    def fake_keyring(entries, calls):
+        def run(cmd, **_kwargs):
+            if cmd[0] == "secret-tool":
+                assert cmd[:5] == ["secret-tool", "lookup", "service", "gemini", "username"], cmd
+                user = cmd[5]
+            else:
+                assert cmd[:4] == ["security", "find-generic-password", "-s", "gemini"], cmd
+                assert cmd[4] == "-a" and cmd[-1] == "-w", cmd
+                user = cmd[5]
+            calls.append(user)
+            if isinstance(entries.get(user), BaseException):
+                raise entries[user]
+            if user in entries:
+                return SimpleNamespace(returncode=0, stdout=entries[user] + "\n", stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="no such secret")
+
+        return run
+
+    plain_gem = Path(d) / "plain_home" / ".gemini"
+    plain_gem.mkdir(parents=True)
+    unified_gem = Path(d) / "unified_home" / ".gemini"
+    unified_gem.mkdir(parents=True)
+    (unified_gem / "antigravity-unified-session").write_text("")
+    for platform in ("linux", "darwin"):
+        calls = []
+        with (
+            patch.object(agents.sys, "platform", platform),
+            patch.object(
+                agents.subprocess, "run", side_effect=fake_keyring({"antigravity-unified": unified_tok}, calls)
+            ),
+        ):
+            found = agents._agy_keyring_lookup(plain_gem)
+        check(
+            f"_agy_keyring_lookup falls back to username antigravity-unified ({platform})",
+            found == ("antigravity-unified", unified_tok) and calls == ["antigravity", "antigravity-unified"],
+            f"found={found!r} calls={calls!r}",
+        )
+        calls = []
+        with (
+            patch.object(agents.sys, "platform", platform),
+            patch.object(agents.subprocess, "run", side_effect=fake_keyring({"antigravity": legacy_tok}, calls)),
+        ):
+            found = agents._agy_keyring_lookup(plain_gem)
+        check(
+            f"_agy_keyring_lookup reads the legacy username antigravity first ({platform})",
+            found == ("antigravity", legacy_tok) and calls == ["antigravity"],
+            f"found={found!r} calls={calls!r}",
+        )
+    both = {"antigravity": legacy_tok, "antigravity-unified": unified_tok}
+    calls = []
+    with (
+        patch.object(agents.sys, "platform", "linux"),
+        patch.object(agents.subprocess, "run", side_effect=fake_keyring(both, calls)),
+    ):
+        found = agents._agy_keyring_token(unified_gem)
+    check(
+        "_agy_keyring_token prefers antigravity-unified when the unified-session flag is set",
+        found == unified_tok and calls == ["antigravity-unified"],
+        f"found={found!r} calls={calls!r}",
+    )
+    calls = []
+    with (
+        patch.object(agents.sys, "platform", "linux"),
+        patch.object(agents.subprocess, "run", side_effect=fake_keyring(both, calls)),
+    ):
+        found = agents._agy_keyring_token(plain_gem)
+    check(
+        "_agy_keyring_token prefers antigravity without the unified-session flag",
+        found == legacy_tok and calls == ["antigravity"],
+        f"found={found!r} calls={calls!r}",
+    )
+    calls = []
+    with (
+        patch.object(agents.sys, "platform", "linux"),
+        patch.object(agents.subprocess, "run", side_effect=fake_keyring({"antigravity": "not json"}, calls)),
+    ):
+        found = agents._agy_keyring_token(unified_gem)
+    check(
+        "_agy_keyring_token returns None when neither username holds a usable token",
+        found is None and calls == ["antigravity-unified", "antigravity"],
+        f"found={found!r} calls={calls!r}",
+    )
+
+    calls = []
+    with (
+        patch.object(agents.sys, "platform", "linux"),
+        patch.object(
+            agents.subprocess,
+            "run",
+            side_effect=fake_keyring({"antigravity-unified": "not json", "antigravity": legacy_tok}, calls),
+        ),
+    ):
+        found = agents._agy_keyring_lookup(unified_gem)
+    check(
+        "_agy_keyring_lookup moves on when the preferred entry is unusable",
+        found == ("antigravity", legacy_tok) and calls == ["antigravity-unified", "antigravity"],
+        f"found={found!r} calls={calls!r}",
+    )
+    calls = []
+    timeout_first = {
+        "antigravity": subprocess.TimeoutExpired(["secret-tool"], 10),
+        "antigravity-unified": unified_tok,
+    }
+    with (
+        patch.object(agents.sys, "platform", "linux"),
+        patch.object(agents.subprocess, "run", side_effect=fake_keyring(timeout_first, calls)),
+    ):
+        found = agents._agy_keyring_lookup(plain_gem)
+    check(
+        "_agy_keyring_lookup moves on after a keyring timeout",
+        found == ("antigravity-unified", unified_tok) and calls == ["antigravity", "antigravity-unified"],
+        f"found={found!r} calls={calls!r}",
+    )
+    calls = []
+    with (
+        patch.object(agents.sys, "platform", "linux"),
+        patch.object(
+            agents.subprocess, "run", side_effect=fake_keyring({"antigravity": FileNotFoundError("secret-tool")}, calls)
+        ),
+    ):
+        found = agents._agy_keyring_lookup()
+    check(
+        "_agy_keyring_lookup stops when the keyring tool is missing",
+        found is None and calls == ["antigravity"],
+        f"found={found!r} calls={calls!r}",
+    )
+
+    # Seeding an isolated worker home from a unified keyring login (no source token file).
+    uni_src = Path(d) / "uni_src_home" / ".gemini"
+    (uni_src / "antigravity-cli").mkdir(parents=True)
+    (uni_src / "antigravity-unified-session").write_text("")
+    iso_uni = Path(d) / "iso_uni"
+    (iso_uni / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (iso_uni / ".gemini" / "antigravity-cli" / ".tauceti-creds-source").write_text(str(uni_src / "antigravity-cli"))
+    calls = []
+    with (
+        patch.object(agents.sys, "platform", "linux"),
+        patch.object(agents.subprocess, "run", side_effect=fake_keyring({"antigravity-unified": unified_tok}, calls)),
+    ):
+        agents._ensure_isolated_agy_auth(iso_uni)
+    seeded_uni = iso_uni / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    check(
+        "isolated home is seeded from the antigravity-unified keyring entry",
+        seeded_uni.is_file()
+        and seeded_uni.read_text() == unified_tok
+        and stat.S_IMODE(seeded_uni.stat().st_mode) == 0o600
+        and calls == ["antigravity-unified"]
+        and not (iso_uni / ".gemini" / "antigravity-unified-session").exists(),
+        f"calls={calls!r}",
+    )
 
     # Isolated worker home without a seeded token fails closed without spawning `agy -p /usage`.
     iso_no_tok = Path(d) / "iso_no_tok"

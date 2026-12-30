@@ -35,7 +35,7 @@ from .agents import (
     BUBBLE_REPO,
     KIRO_BUBBLE_MIN_VERSION,
     BuildCacheWait,
-    _agy_keyring_token,
+    _agy_keyring_lookup,
     _agy_source_auth_dir,
     _read_agy_oauth_token,
     _resolve_agy_bubble_binary,
@@ -46,6 +46,8 @@ from .agents import (
     bubble_supports_lake_cache_service,
     bubble_version_meets_minimum,
     ensure_fork_proxy_current,
+    grok_credential,
+    grok_process_env,
     installed_bubble_version,
     isolate_home,
     resolve_authoring_profile,
@@ -58,6 +60,7 @@ from .claude_api import api_mode, configure_api
 from .cli_flags import add_doctor_flags, add_github_account_flag, add_source_flags
 from .config import (
     EXTRA_ROADMAP_PROMPT_MAX_CHARS,
+    PROGRESS_STRATEGIES,
     AdmissionUnavailable,
     AuthenticationWait,
     ClaimCollision,
@@ -75,12 +78,16 @@ from .config import (
     legacy_project,
     log,
     one_line,
+    own_branches,
+    progress_max_open,
+    progress_strategy,
     roadmap_only,
     roadmap_targets,
     sanitize_wid,
     security_audit_problem,
     set_log_file,
     validate_extra_roadmap_prompt,
+    validate_progress_strategy,
     warn_red,
 )
 from .constants import (
@@ -97,6 +104,7 @@ from .constants import (
     EXPLICIT_TASKS,
     OPENROUTER_MODELS,
     PR_TASKS,
+    PROGRESS_MAX_OPEN,
     TAUCETI,
     WORK_TASKS,
 )
@@ -168,7 +176,8 @@ the cascade (priority order; a round does the first that applies):
   rebase    bring our open PRs up to date with their base branch
   bump      adapt a red bump-mathlib PR (the worker never authors one)
   lint-repair  fix what TauCeti's daily full lint found on main, on its red lint-repair PR
-  progress  write a roadmap's STATUS.md / PROGRESS.md report (globally paced at 8h)
+  progress  write a roadmap's STATUS.md / PROGRESS.md report (globally paced at 8h, or per
+            roadmap with --progress-strategy threshold)
   fix-ci    fix red CI on one of our PRs
   fix       address review feedback on one of our PRs
   review    review an open PR (runs the tauceti-review engine)
@@ -189,7 +198,8 @@ examples:
   tauceti work --pr 412                 whatever the cascade wants to do to PR #412
   tauceti work --pr 412,415 --only review,fix   only those two PRs, only those two units
   tauceti work --only roadmap --roadmap-only ReductiveGroups
-  tauceti work --loop --full-quality --roadmap-only GRH   an umbrella: every area one goal needs
+  tauceti work --loop --roadmap-only GRH   an umbrella: every area one goal needs
+  tauceti work --loop --not-full-quality   quality-pass checks Q1, Q2 and Q5 only, not all five
   tauceti work --loop --roadmap-skip OneParameterSemigroups   leave that area to other workers
   tauceti work --only roadmap --extra-roadmap-prompt "Work on the material relevant to Higher Topos Theory"
   tauceti work --only review --agent claude --bubble
@@ -206,6 +216,7 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_WORKER_ID      pins the worker id (else `work` auto-assigns worker1, worker2, ...)
   TAUCETI_ROADMAP_ONLY   single roadmap area or umbrella (unset = a fresh random area each round; "" = the agent chooses)
   TAUCETI_ROADMAP_SKIP   comma-separated roadmap areas to exclude from selection
+  TAUCETI_PROGRESS_STRATEGY / _MAX_OPEN / _SKIP   defaults for the --progress-* flags
   TAUCETI_ALL_ROADMAPS=1 same as --all-roadmaps
   TAUCETI_EXTRA_ROADMAP_PROMPT   extra guidance for roadmap rounds; default for --extra-roadmap-prompt
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
@@ -223,7 +234,7 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_CODEX_AUTO_REFRESH=1  renew an expired Codex token (only if nothing else uses auth.json; docs/quota.md)
   TAUCETI_CODEX_REFRESH_PLANS  comma-separated Codex plans that may be renewed beyond the built-in list (see docs/quota.md)
   TAUCETI_CLAUDE_USAGE_CREDENTIALS  a second Claude login read for usage only (agents on a setup-token)
-  TAUCETI_FULL_QUALITY=1 same as --full-quality
+  TAUCETI_FULL_QUALITY=0 same as --not-full-quality (unset or 1: every quality-pass check, the default)
   TAUCETI_ACCOUNT        default for --account (require a specific Codex account)
   TAUCETI_GITHUB_ACCOUNT default for --github-account (select the GitHub login)
   TAUCETI_OVERLAP_BATCH_COMMITS  commits per scan session (default 160)
@@ -306,8 +317,9 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="which agent to run: auto (Codex preferred, Opus fallback), codex, claude, "
         "agy (Antigravity CLI, exact model, subscription-paced, explicit-only), "
-        "kiro (exact model, subscription credits), or deepseek/minimax (pay-per-token "
-        "OpenRouter). Kiro/OpenRouter are unpaced; agy/Kiro/OpenRouter are explicit-only "
+        "kiro (exact model, subscription credits), grok (Grok Build CLI, host authoring only), or "
+        "deepseek/minimax (pay-per-token OpenRouter). Kiro/Grok/OpenRouter are unpaced; "
+        "agy/Kiro/Grok/OpenRouter are explicit-only "
         "(default: $TAUCETI_AGENT or auto)",
     )
     p.add_argument(
@@ -393,6 +405,37 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "$TAUCETI_ROADMAP_SKIP for this run",
     )
     p.add_argument(
+        "--progress-strategy",
+        dest="progress_strategy",
+        default=None,
+        choices=PROGRESS_STRATEGIES,
+        help="for progress rounds, how a report is found. Unset: TauCetiProgress's project-wide `due` "
+        "check, then its default plan. `threshold`: no due check; the round runs `plan --strategy "
+        "threshold`, which takes a roadmap on its own merged PRs and days since its last report, and "
+        "waits for the time that plan names (at most $TAUCETI_PROGRESS_POLL seconds) when none "
+        "qualifies. Needs a TauCetiProgress revision that has the strategy, as the default "
+        "$TAUCETI_PROGRESS_REF does. "
+        "Overrides $TAUCETI_PROGRESS_STRATEGY for this run",
+    )
+    p.add_argument(
+        "--progress-max-open",
+        dest="progress_max_open",
+        type=positive_integer,
+        default=None,
+        metavar="N",
+        help="under --progress-strategy threshold, plan no new report while N progress reports of "
+        f"this account are open in the roadmap repository (default {PROGRESS_MAX_OPEN}). Overrides "
+        "$TAUCETI_PROGRESS_MAX_OPEN for this run",
+    )
+    p.add_argument(
+        "--progress-skip",
+        dest="progress_skip",
+        default=None,
+        metavar="AREA[,AREA...]",
+        help="for progress rounds, a comma-separated list of roadmap areas never to report on, passed "
+        "to `plan` as --skip-area under either strategy. Overrides $TAUCETI_PROGRESS_SKIP for this run",
+    )
+    p.add_argument(
         "--all-roadmaps",
         dest="all_roadmaps",
         action=argparse.BooleanOptionalAction,
@@ -447,11 +490,24 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="instruct source-changing agents to apply the self-tested label to eligible PRs after successful local verification",
     )
+    # The quality pass is full by default. The two flags share a destination, so the last one given
+    # wins, as with the --x/--no-x pairs; --no-full-quality is the older spelling of --not-full-quality.
+    p.add_argument(
+        "--not-full-quality",
+        "--no-full-quality",
+        dest="full_quality",
+        action="store_false",
+        default=None,
+        help="have agents run only quality-pass checks Q1, Q2 and Q5 (the duplicate and proof-length checks) "
+        "and write `declined — not run` on the others; by default they run all five. Sets $TAUCETI_FULL_QUALITY=0",
+    )
     p.add_argument(
         "--full-quality",
-        action=argparse.BooleanOptionalAction,
+        dest="full_quality",
+        action="store_true",
         default=None,
-        help="have agents run all five quality-pass checks; by default they run Q1, Q2 and Q5 and decline the others",
+        help="have agents run all five quality-pass checks. This is the default; the flag is kept so existing "
+        "commands keep working, and overrides $TAUCETI_FULL_QUALITY=0 or an earlier --not-full-quality",
     )
     p.add_argument(
         "--extra-roadmap-prompt",
@@ -481,6 +537,18 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         help="opt OUT of avoiding roadmap targets other contributors have claimed on the "
         "intentions board (claim-respect is on by default). Sets $TAUCETI_RESPECT_CLAIMS=false",
+    )
+    p.add_argument(
+        "--own-branches",
+        dest="own_branches",
+        default=None,
+        metavar="REGEX",
+        help="maintain only pull requests whose head branch name the regular expression matches "
+        "anywhere (re.search): rebase, fix, fix-ci, bump and lint-repair take no other, and only "
+        "those of your own count toward --max-open-prs. For one login shared by several operators, "
+        "e.g. --own-branches='-(alpha|beta)$' for the workers `alpha` and `beta`, since roadmap "
+        "branches end in -<worker id>. Reviews are unaffected. Overrides $TAUCETI_OWN_BRANCHES for "
+        "this run",
     )
     p.add_argument(
         "--no-reactions",
@@ -1166,6 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
                     "roadmap_targets_fallback": 1,
                     "goal": 1,
                     "targets_inspect": 1,
+                    "targets_format": 2,
                     "self_tested": 1,
                     "source_selection": 1,
                     "prefer_forge": 1,
@@ -1527,6 +1596,13 @@ def apply_all_roadmaps(args) -> None:
         os.environ["TAUCETI_ALL_ROADMAPS"] = "1" if args.all_roadmaps else "0"
 
 
+def apply_full_quality(args) -> None:
+    """--full-quality / --not-full-quality override $TAUCETI_FULL_QUALITY for this run and its loop
+    children (read live via full_quality()); neither leaves the inherited value, unset meaning full."""
+    if getattr(args, "full_quality", None) is not None:
+        os.environ["TAUCETI_FULL_QUALITY"] = "1" if args.full_quality else "0"
+
+
 def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[int, ...] = ()) -> int:
     if "security-audit" in only:
         from .security_audit import require_admin
@@ -1611,6 +1687,22 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         from .targets import load_targets
 
         load_targets(roadmap_targets())
+    for flag, variable in (
+        ("progress_strategy", "TAUCETI_PROGRESS_STRATEGY"),
+        ("progress_max_open", "TAUCETI_PROGRESS_MAX_OPEN"),
+        ("progress_skip", "TAUCETI_PROGRESS_SKIP"),
+    ):
+        if getattr(args, flag, None) is not None:
+            os.environ[variable] = str(getattr(args, flag))
+    try:
+        if progress_strategy() is not None:
+            validate_progress_strategy(progress_strategy())
+    except ValueError as e:
+        raise Die(f"--progress-strategy / $TAUCETI_PROGRESS_STRATEGY {e}") from None
+    try:
+        progress_max_open()
+    except ValueError as e:
+        raise Die(f"--progress-max-open / $TAUCETI_PROGRESS_MAX_OPEN {e}") from None
     if getattr(args, "roadmap_targets_fallback", None) is not None:
         os.environ["TAUCETI_ROADMAP_TARGETS_FALLBACK"] = "1" if args.roadmap_targets_fallback else "0"
     if getattr(args, "goal", None) is not None:
@@ -1626,8 +1718,7 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     # Persist the operator's choice into loop children and recovery rounds.
     if getattr(args, "self_tested", None) is not None:
         os.environ["TAUCETI_SELF_TESTED"] = "1" if args.self_tested else "0"
-    if getattr(args, "full_quality", None) is not None:
-        os.environ["TAUCETI_FULL_QUALITY"] = "1" if args.full_quality else "0"
+    apply_full_quality(args)
     # --extra-roadmap-prompt likewise: validated here, at the boundary, then read live by do_roadmap via
     # extra_roadmap_prompt() so loop children see it without a flag of their own.
     if getattr(args, "extra_roadmap_prompt", None) is not None:
@@ -1654,6 +1745,12 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
         os.environ["TAUCETI_ROADMAP_EXTRA_IDENTITIES"] = args.roadmap_extra_identities
     if getattr(args, "respect_claims", None) is False:
         os.environ["TAUCETI_RESPECT_CLAIMS"] = "false"
+    if getattr(args, "own_branches", None) is not None:
+        os.environ["TAUCETI_OWN_BRANCHES"] = args.own_branches
+    try:
+        own_branches()
+    except re.error as e:
+        raise Die(f"--own-branches / $TAUCETI_OWN_BRANCHES: not a regular expression ({e})") from None
     # --auto-refresh likewise, so a loop child renews on the same authority the driver was given.
     if getattr(args, "auto_refresh", None):
         os.environ["TAUCETI_AUTO_REFRESH"] = "1"
@@ -2028,6 +2125,7 @@ def cmd_host_doctor(args) -> int:
     rows.append(("pi", _have("pi"), "for --agent deepseek/minimax"))
     rows.append(("agy", _have("agy"), "for --agent agy"))
     rows.append(("kiro-cli", _have("kiro-cli"), "for --agent kiro"))
+    rows.append(("grok", _have("grok"), "for --agent grok"))
     rows.append(("tmux", _have("tmux"), "optional `tauceti workers tmux` log workspace"))
     codex_creds = codex_dir(cfg.home) / "auth.json"
     rows.append(("codex creds", _safe_exists(codex_creds), str(codex_creds)))
@@ -2044,7 +2142,7 @@ def cmd_host_doctor(args) -> int:
             note += f", id {acct.account_id}"
         rows.append(("codex account", acct.describes_an_account and not acct.conflict, note))
     claude_creds = claude_dir(cfg.home) / ".credentials.json"
-    if _safe_exists(claude_creds) or sys.platform != "darwin":
+    if _safe_exists(claude_creds) or sys.platform != "darwin" or claude_usage_credentials() is not None:
         rows.append(("claude creds", _safe_exists(claude_creds), str(claude_creds)))
     else:
         # macOS keeps Claude creds in the login Keychain, not a file; the pacer reads them there.
@@ -2071,12 +2169,12 @@ def cmd_host_doctor(args) -> int:
     agy_state = agy_dir / "jetski_state.pbtxt"
     agy_token_ok = _safe_exists(agy_token)
     agy_state_ok = _safe_exists(agy_state)
-    agy_keyring_ok = False if agy_token_ok else (_agy_keyring_token() is not None)
-    agy_auth_ok = agy_token_ok or agy_keyring_ok or agy_state_ok
+    agy_keyring = None if agy_token_ok else _agy_keyring_lookup(agy_dir.parent)
+    agy_auth_ok = agy_token_ok or agy_keyring is not None or agy_state_ok
     agy_note = (
         str(agy_token)
         if agy_token_ok
-        else ("OS keyring (service=gemini, username=antigravity)" if agy_keyring_ok else str(agy_state))
+        else (f"OS keyring (service=gemini, username={agy_keyring[0]})" if agy_keyring else str(agy_state))
     )
     rows.append(("agy auth", agy_auth_ok, agy_note))
     kiro_db = kiro_data_dir(cfg.home) / "data.sqlite3"
@@ -2087,6 +2185,11 @@ def cmd_host_doctor(args) -> int:
             "$KIRO_API_KEY" if (os.environ.get("KIRO_API_KEY") or "").strip() else str(kiro_db),
         )
     )
+    try:
+        grok_auth, grok_problem = grok_credential(os.environ), None
+    except Die as error:
+        grok_auth, grok_problem = None, str(error)
+    rows.append(("grok auth", not grok_problem, grok_problem or str(grok_auth or "$XAI_API_KEY")))
     if legacy_project():
         problem = _virtualenv_data_problem()
         rows.append(("data root", not problem, problem or str(legacy_data_root())))
@@ -2191,6 +2294,15 @@ def preflight(cfg: Config, opts: RoundOpts) -> None:
     # Rounds that may push to the contributor's fork (everything except review, which only reads/comments).
     # The fork-PR preflight below is scoped to these so a `--only review` worker is never blocked by it.
     uses_fork = any(_bubble(s, opts) for s in WORK_TASKS if s not in ("review", "overlap-scan") and want(opts.only, s))
+    if opts.work_model == "grok" and not opts.dry_run:
+        if uses_bubble:
+            raise Die("preflight: --agent grok currently supports host mode only; drop --bubble to run on the host.")
+        if reviews():
+            raise Die(
+                "preflight: --agent grok currently supports authoring tasks only (use --skip review or "
+                "--only fix,fix-ci,rebase,roadmap,...); native Grok review support awaits TauCetiReview#213."
+            )
+        grok_process_env()  # Die now, before any claim, without a credential the round can use
     if uses_bubble and opts.work_model == "agy" and not opts.dry_run:
         if not bubble_supports_allow_domain():
             raise Die(

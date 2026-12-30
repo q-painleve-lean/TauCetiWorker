@@ -31,8 +31,16 @@ from pathlib import Path
 from typing import NoReturn
 
 from . import worker_scopes
-from .config import positive_integer, security_audit_problem, validate_extra_roadmap_prompt
-from .constants import AGENTS, ALLOWED_TASKS, DRAIN_SIGNAL, EX_HALTED, EXPLICIT_TASKS, MAX_OPEN_PRS
+from .config import PROGRESS_STRATEGIES, positive_integer, security_audit_problem, validate_extra_roadmap_prompt
+from .constants import (
+    AGENTS,
+    ALLOWED_TASKS,
+    DRAIN_SIGNAL,
+    EX_HALTED,
+    EXPLICIT_TASKS,
+    MAX_OPEN_PRS,
+    PROGRESS_MAX_OPEN,
+)
 from .github import unselected_github_env, validate_github_account
 from .paths import HERE, ensure_ssl_cert_file, entry_cmd, fleet_dir, self_argv, self_env
 from .quota import PACE_PROVIDERS, effective_pace_specs, pace_env, parse_pace_curve
@@ -70,6 +78,10 @@ _WORKER_KEYS = {
     "goal_only",
     "roadmap_extra_identities",
     "respect_claims",
+    "own_branches",
+    "progress_strategy",
+    "progress_max_open",
+    "progress_skip",
     "reactions",
     "extra_roadmap_prompt",
     "self_tested",
@@ -278,6 +290,16 @@ def _extra_roadmap_prompt(value, where: str) -> str | None:
         raise WorkersError(f"{where}: {e}") from None
 
 
+def _own_branches(value, where: str) -> str | None:
+    pattern = _string(value, where, optional=True)
+    if pattern is not None:
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            raise WorkersError(f"{where}: not a regular expression ({e})") from None
+    return pattern
+
+
 def _pace(value, where: str) -> str | None:
     """A pacing curve, checked here at the CONFIGURATION boundary. Without this a typo passes `workers
     apply --check`, and the manager discovers it only by launching a worker that rejects its own --pace
@@ -379,10 +401,16 @@ class WorkerSpec:
     goal_only: bool = False
     roadmap_extra_identities: tuple[str, ...] = ()
     respect_claims: bool = True
+    own_branches: str | None = None
+    progress_strategy: str | None = None
+    progress_max_open: int | None = None
+    progress_skip: tuple[str, ...] = ()
     reactions: bool = True
     extra_roadmap_prompt: str | None = None
     self_tested: bool = False
-    full_quality: bool = False
+    # None inherits $TAUCETI_FULL_QUALITY (every quality-pass check when unset); True and False are
+    # explicit, kept in the definition and passed as --full-quality / --not-full-quality.
+    full_quality: bool | None = None
     source: str | None = None
     author_model: str | None = None
     author_effort: str | None = None
@@ -430,6 +458,12 @@ class WorkerSpec:
             raise WorkersError(f"workers[{index}].max_open_prs {error}") from None
         if not isinstance(raw.get("max_open_prs", MAX_OPEN_PRS), int):
             raise WorkersError(f"workers[{index}].max_open_prs must be an integer")
+        strategy = _string(raw.get("progress_strategy"), f"workers[{index}].progress_strategy", optional=True)
+        if strategy is not None and strategy not in PROGRESS_STRATEGIES:
+            raise WorkersError(f"workers[{index}].progress_strategy must be one of: {', '.join(PROGRESS_STRATEGIES)}")
+        reports = raw.get("progress_max_open")
+        if reports is not None and (isinstance(reports, bool) or not isinstance(reports, int) or reports < 1):
+            raise WorkersError(f"workers[{index}].progress_max_open must be a positive integer")
         spec = WorkerSpec(
             id=wid,
             conf=_string(raw.get("conf"), f"workers[{index}].conf", optional=True),
@@ -470,8 +504,14 @@ class WorkerSpec:
                 raw.get("roadmap_extra_identities", []), f"workers[{index}].roadmap_extra_identities"
             ),
             self_tested=_boolean(raw.get("self_tested", False), f"workers[{index}].self_tested"),
-            full_quality=_boolean(raw.get("full_quality", False), f"workers[{index}].full_quality"),
+            full_quality=None
+            if raw.get("full_quality") is None
+            else _boolean(raw["full_quality"], f"workers[{index}].full_quality"),
             respect_claims=_boolean(raw.get("respect_claims", True), f"workers[{index}].respect_claims"),
+            own_branches=_own_branches(raw.get("own_branches"), f"workers[{index}].own_branches"),
+            progress_strategy=strategy,
+            progress_max_open=reports,
+            progress_skip=_strings(raw.get("progress_skip", []), f"workers[{index}].progress_skip"),
             reactions=_boolean(raw.get("reactions", True), f"workers[{index}].reactions"),
             extra_roadmap_prompt=_extra_roadmap_prompt(
                 raw.get("extra_roadmap_prompt"), f"workers[{index}].extra_roadmap_prompt"
@@ -578,10 +618,14 @@ class WorkerSpec:
             value["goal_only"] = True
         if self.self_tested:
             value["self_tested"] = True
-        if self.full_quality:
-            value["full_quality"] = True
+        if self.full_quality is not None:
+            value["full_quality"] = self.full_quality
         if not self.respect_claims:
             value["respect_claims"] = False
+        if self.progress_max_open is not None:
+            value["progress_max_open"] = self.progress_max_open
+        if self.progress_skip:
+            value["progress_skip"] = list(self.progress_skip)
         if not self.reactions:
             value["reactions"] = False
         for name in (
@@ -589,6 +633,8 @@ class WorkerSpec:
             "conf",
             "github_state_url",
             "github_state_token_file",
+            "own_branches",
+            "progress_strategy",
             "extra_roadmap_prompt",
             "source",
             "roadmap_targets",
@@ -618,6 +664,29 @@ class WorkerSpec:
 
         payload = json.dumps(self.as_dict(), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+    def recorded_fingerprints(self) -> frozenset[str]:
+        """Every fingerprint under which a stopped record may hold this unchanged definition.
+
+        Before `full_quality` became three-state, `false` was the default and was left out of the
+        serialised definition. A record written then for a definition that says `full_quality = false`
+        therefore carries the hash without the field. It is the same definition, so the terminal
+        decision in that record (stopped under `never`, a clean exit under `on-failure`, a halt)
+        still stands. A live worker is compared with `fingerprint()` alone, so that it is refreshed
+        and its next round gets `--not-full-quality`.
+
+        The older hash is also the current hash of the same definition with the field unset. The
+        manager therefore uses this only for a record that predates SPEC_RECORD_VERSION and that it
+        did not itself produce by draining the worker for replacement; see `run_manager`.
+        """
+        import hashlib
+
+        current = self.fingerprint()
+        if self.full_quality is not False:
+            return frozenset({current})
+        legacy = {key: value for key, value in self.as_dict().items() if key != "full_quality"}
+        payload = json.dumps(legacy, sort_keys=True, separators=(",", ":"))
+        return frozenset({current, hashlib.sha256(payload.encode()).hexdigest()[:16]})
 
     def work_argv(self) -> list[str]:
         argv = self_argv("work", "--loop", "--worker-id", self.id)
@@ -658,6 +727,13 @@ class WorkerSpec:
             argv += ["--roadmap-extra-identities", ",".join(self.roadmap_extra_identities)]
         if not self.respect_claims:
             argv.append("--ignore-claims")
+        if self.progress_strategy is not None:
+            argv += ["--progress-strategy", self.progress_strategy]
+        if self.progress_max_open is not None:
+            argv += ["--progress-max-open", str(self.progress_max_open)]
+        if self.progress_skip:
+            # One argument: an area list is operator text and must not read as a flag.
+            argv.append(f"--progress-skip={','.join(self.progress_skip)}")
         if not self.reactions:
             argv.append("--no-reactions")
         for field, flag in (
@@ -682,11 +758,14 @@ class WorkerSpec:
             argv.append("--goal-only" if self.goal_only else "--no-goal-only")
         if self.self_tested:
             argv.append("--self-tested")
-        if self.full_quality:
-            argv.append("--full-quality")
+        if self.full_quality is not None:
+            argv.append("--full-quality" if self.full_quality else "--not-full-quality")
         if self.extra_roadmap_prompt is not None:
             # One argument: free text may begin with `-`, which argparse would otherwise read as a flag.
             argv.append(f"--extra-roadmap-prompt={self.extra_roadmap_prompt}")
+        if self.own_branches is not None:
+            # One argument, for the same reason: a pattern such as `-alpha$` begins with `-`.
+            argv.append(f"--own-branches={self.own_branches}")
         if self.stream:
             argv.append("--stream")
         if self.isolate_home:
@@ -1064,6 +1143,7 @@ def cmd_managed_runner(args) -> int:
                 process_group=None,
                 instance=uuid.uuid4().hex,
                 spec_hash=spec.fingerprint(),
+                spec_record_version=SPEC_RECORD_VERSION,
                 applied_spec=spec.as_dict(),
                 max_open_prs=spec.max_open_prs,
                 pending_read_policy=None,
@@ -1180,6 +1260,11 @@ def cmd_managed_runner(args) -> int:
 def _stop_runner(worker_id: str, runtime_dir: Path | None = None) -> bool:
     response = _socket_request(runner_socket(worker_id, runtime_dir), {"action": "stop"})
     return bool(response and response.get("ok"))
+
+
+# Version of the status record's `spec_hash`. Records without it were written when `full_quality =
+# false` was left out of the serialised definition; see WorkerSpec.recorded_fingerprints.
+SPEC_RECORD_VERSION = 2
 
 
 def _drain_runner(worker_id: str, runtime_dir: Path | None = None) -> bool:
@@ -1328,6 +1413,9 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
         exit_outcomes: dict[str, tuple[str, int]] = {}
         launch_failures: dict[str, tuple[str, int, float]] = {}
         stopping_workers: dict[str, float] = {}
+        # Workers this manager is stopping because their definition changed. Their stopped record
+        # is not a terminal decision: the replacement must launch whatever the restart policy.
+        replacing: set[str] = set()
         observed_workers: dict[str, dict] = {}
         scopes = worker_scopes.Scopes(runtime_dir)
         last_good: list[WorkerSpec] | None = None
@@ -1371,6 +1459,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     "roadmap_targets_fallback": 1,
                     "goal": 1,
                     "targets_inspect": 1,
+                    "targets_format": 2,
                 }
             if action == "restart":
                 wid = req.get("id")
@@ -1483,6 +1572,10 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     ):
                         StatusPublisher(status_path(wid, state_dir)).update(restart_count=0)
                         launch_failures.pop(wid, None)
+                    if not should_run:
+                        replacing.discard(wid)
+                    elif is_live and changed:
+                        replacing.add(wid)
                     if is_live and (not should_run or changed or wid in restart_ids):
                         # Rounds are all-or-nothing: a restart (explicit, or for a changed definition)
                         # waits for the round in flight unless its optional deadline has passed.
@@ -1514,6 +1607,13 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     ):
                         prior = observed
                     forced = wid in restart_ids or wid in enable_ids
+                    # A stopped record written before `full_quality = false` was serialised names the
+                    # same definition under its older hash; see WorkerSpec.recorded_fingerprints.
+                    recorded = prior.get("spec_hash") == spec.fingerprint() or (
+                        wid not in replacing
+                        and prior.get("spec_record_version") is None
+                        and prior.get("spec_hash") in spec.recorded_fingerprints()
+                    )
                     # Adopted wrappers are not Popen children. A missing terminal
                     # receipt must still honor their restart policy and backoff.
                     if (
@@ -1533,14 +1633,14 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                     if not forced and (
                         outcome[1] == EX_HALTED
                         if outcome and outcome[0] == spec.fingerprint()
-                        else prior.get("spec_hash") == spec.fingerprint() and prior.get("exit_code") == EX_HALTED
+                        else recorded and prior.get("exit_code") == EX_HALTED
                     ):
                         continue
                     if (
                         not forced
                         and not (outcome and outcome[0] == spec.fingerprint())
                         and spec.restart == "never"
-                        and prior.get("spec_hash") == spec.fingerprint()
+                        and recorded
                         and prior.get("stopped_at")
                     ):
                         continue
@@ -1553,7 +1653,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                         not forced
                         and not (outcome and outcome[0] == spec.fingerprint())
                         and spec.restart == "on-failure"
-                        and prior.get("spec_hash") == spec.fingerprint()
+                        and recorded
                         and prior.get("exit_code") == 0
                     ):
                         continue
@@ -1574,6 +1674,7 @@ def run_manager(config: Path, interval: float = DEFAULT_INTERVAL) -> int:
                         unreported_exit(wid, spec.fingerprint())
                         continue
                     child_generations[wid] = spec.fingerprint()
+                    replacing.discard(wid)
                     exit_outcomes.pop(wid, None)
                     restart_ids.discard(wid)
                     restart_deadlines.pop(wid, None)
@@ -1932,6 +2033,18 @@ def _worker_configuration_lines(item: dict, width: int) -> list[str]:
             guidance += " (unused: the roadmap phase is not enabled)"
         lines.extend(_status_field("guidance", [guidance], width))
 
+    if spec.get("own_branches"):
+        lines.extend(_status_field("branches", [f"only those matching {spec['own_branches']}"], width))
+    reports = []
+    if spec.get("progress_strategy"):
+        reports.append(f"{spec['progress_strategy']} strategy")
+        reports.append(f"at most {spec.get('progress_max_open', PROGRESS_MAX_OPEN)} open")
+    skips = spec.get("progress_skip")
+    if isinstance(skips, list) and skips:
+        reports.append("skip: " + ", ".join(map(str, skips)))
+    if reports:
+        lines.extend(_status_field("reports", reports, width))
+
     if spec.get("source"):
         lines.extend(_status_field("source", [str(spec["source"])], width))
 
@@ -2159,6 +2272,7 @@ def add_dashboard_worker(
     roadmap_skip: str | None,
     github_account: str | None = None,
     extra_roadmap_prompt: str | None = None,
+    own_branches: str | None = None,
     roadmap_targets: str | None = None,
     roadmap_targets_fallback: bool = False,
     goal: str | None = None,
@@ -2180,6 +2294,7 @@ def add_dashboard_worker(
             roadmap_only=roadmap_only,
             roadmap_skip=tuple(part.strip() for part in (roadmap_skip or "").split(",") if part.strip()),
             extra_roadmap_prompt=extra_roadmap_prompt,
+            own_branches=_own_branches(own_branches, "own_branches"),
             roadmap_targets=_roadmap_targets(
                 str(Path(roadmap_targets).expanduser().resolve()) if roadmap_targets else None, "roadmap_targets"
             ),
@@ -2606,6 +2721,9 @@ def parse_legacy_config(path: Path) -> list[WorkerSpec]:
             if token == "--no-all-roadmaps":
                 values["all_roadmaps"] = False
                 continue
+            if token in ("--not-full-quality", "--no-full-quality"):
+                values["full_quality"] = False
+                continue
             if token.startswith("--") and "=" in token:
                 token, value = token.split("=", 1)
             else:
@@ -2714,7 +2832,7 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument(
         "--ignore-quota",
         action="store_true",
-        help="ignore soft pacing for explicit codex/claude; Kiro/OpenRouter are already unpaced",
+        help="ignore soft pacing for explicit codex/claude; Kiro/Grok/OpenRouter are already unpaced",
     )
     add.add_argument(
         "--auto-refresh",
@@ -2724,7 +2842,21 @@ def add_workers_parser(subparsers) -> None:
         "(see `tauceti work --help`)",
     )
     add.add_argument("--self-tested", action="store_true", help="apply the self-tested label after local verification")
-    add.add_argument("--full-quality", action="store_true", help="run all five quality-pass checks, not Q1, Q2, Q5")
+    add.add_argument(
+        "--not-full-quality",
+        dest="full_quality",
+        action="store_false",
+        default=None,
+        help="run only quality-pass checks Q1, Q2 and Q5, not all five (writes full_quality = false)",
+    )
+    add.add_argument(
+        "--full-quality",
+        dest="full_quality",
+        action="store_true",
+        default=None,
+        help="run all five quality-pass checks even under $TAUCETI_FULL_QUALITY=0 (writes full_quality = true); "
+        "with neither flag the worker inherits the environment, which means all five when unset",
+    )
     add.add_argument("--roadmap-only", help="pin roadmap rounds to one area or umbrella")
     add.add_argument("--roadmap-skip", default="", help="comma-separated roadmap areas to exclude")
     add.add_argument(
@@ -2747,7 +2879,7 @@ def add_workers_parser(subparsers) -> None:
     add.add_argument("--extra-roadmap-prompt", help="extra guidance for roadmap rounds, appended to the agent's prompt")
     add.add_argument("--source", help="source repository; requires roadmap in --only and one pinned roadmap area")
     add.add_argument("--author-model", help="exact authoring model; needs an explicit --agent")
-    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/agy/kiro agent")
+    add.add_argument("--author-effort", help="reasoning effort for an explicit codex/claude/agy/kiro/grok agent")
     add.add_argument("--pace", help="soft pacing curve as time%%:budget%% points, e.g. 0:10,50:70,90:90")
     for provider in PACE_PROVIDERS:
         add.add_argument(f"--pace-{provider}", help=f"soft pacing curve for {provider}'s windows only")

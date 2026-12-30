@@ -61,6 +61,7 @@ gh auth login --scopes workflow
 codex login            # for --agent codex, or auto
 claude auth login      # for --agent claude, or auto
 kiro-cli login         # for explicit --agent kiro
+grok login             # for explicit --agent grok
 ```
 
 Without the `workflow` scope GitHub rejects any push that changes `.github/workflows/`,
@@ -172,10 +173,10 @@ A round does exactly one unit of work: the first of these that applies.
 
 | Step | What it does |
 |------|--------------|
-| **Rebase** | Reconcile one of our conflicting PRs or an authenticated current-head integration repair request, including missing sources or renamed APIs after main moves. Integrate one main snapshot and validate source repair before safe push. Genuine conflict retries renew after verified progress; handoffs retain their per-PR cap. Hold labels pause recovery. |
+| **Rebase** | Reconcile one of our conflicting PRs or an authenticated current-head integration repair request, including missing sources or renamed APIs after main moves. Integrate one main snapshot and validate source repair before safe push. A conflict round on one of our own PRs whose head also has review findings that Fix would repair settles those findings in the same push. Genuine conflict retries renew after verified progress; handoffs retain their per-PR cap. Hold labels pause recovery. |
 | **Bump** | Adapt a red `bump-mathlib/` PR (the review bot opens those to move the Mathlib dependency forward) so `TauCeti/` builds against the new Mathlib. The worker never opens a bump itself. |
 | **Lint repair** | Fix `TauCeti/` on a red `lint-repair/` PR. PR builds lint only the modules a change touches, so TauCeti's daily full lint opens one of these when main carries environment-lint violations elsewhere (for example, a new simp lemma that takes an older one out of simp normal form). The worker never opens one itself. |
-| **Progress** | When the global eight-hour cadence is due and a roadmap has at least 25 new PRs, update its generated `STATUS.md` and `PROGRESS.md` through TauCetiProgress. |
+| **Progress** | When the global eight-hour cadence is due and a roadmap has at least 25 new PRs, update its generated `STATUS.md` and `PROGRESS.md` through TauCetiProgress. A worker can choose a [per-roadmap strategy](docs/reference.md#progress-report-strategy) instead. |
 | **Fix CI** | Repair one of our PRs whose `build` check is red. It cannot be reviewed until it builds, so this comes before Fix. |
 | **Fix** | Address current-head review findings on one of our PRs: fix the code, or contest a wrong finding on its thread. Existing findings can be repaired while CI is pending or unavailable; a green build is not required. |
 | **Review** | Reviewers only (see [Who reviews](#who-reviews)). Review an open PR whose head is green but not yet reviewed, with the `tauceti-review` engine. A head whose scoreboard lacks a rubric the review engine phases in for that PR (such as `quality-pass`) counts as not yet reviewed, because the merge queue requires that row. Maintenance on our own PRs takes priority so author-action work (`ci-failed` or `awaiting-author`) cannot be starved by unrelated reviews. |
@@ -289,7 +290,7 @@ Judgment protocol 8: every inspection is Anthropic Messages API requests that th
 makes itself, with the whole bundle inline, no tools and a JSON schema for the answer.
 `claude-haiku-5-5` (`TRIAGE_MODEL`) judges first, and its pass passes. A Haiku finding, or an
 answer that cannot be read, does not bind by itself: the same request goes once to
-`claude-sonnet-5-5` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
+`claude-sonnet-5-6` (`ESCALATION_MODEL`), whose judgment binds (a finding holds for human
 review; a pass passes). A range whose Haiku concern is still awaiting Sonnet (the Sonnet
 request failed, or the range was split) is retried with Sonnet only, never with Haiku again,
 and both judgments are kept: `request.json`/`response.json` for Haiku,
@@ -514,7 +515,7 @@ Roadmap rounds steer toward one area, a subdirectory of the
 
   ```bash
   uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
-  tauceti work --loop --full-quality --roadmap-only GRH
+  tauceti work --loop --roadmap-only GRH
   ```
 - `--roadmap-skip <area>[,<area>...]` excludes areas from both the random pick
   and the all-areas case. `--roadmap-only` wins on overlap; from an umbrella the
@@ -591,11 +592,12 @@ rather than wandering onto other work.
 
 | `--agent` | Model | Billing |
 | --- | --- | --- |
-| `auto` (default) | Codex (`gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6`, high) fallback | subscription, paced |
-| `codex` | `gpt-6.1-sol`, high effort; Luna fallback if Sol is unavailable | subscription, paced |
-| `claude` | `claude-opus-5-6`, high effort | subscription, paced |
-| `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; model IDs carry effort tiers; explicit-only) | subscription, paced (`agy -p /usage`) |
+| `auto` (default) | Codex (`gpt-6.2-sol` → `gpt-6.1-sol` → Luna if unavailable, high) preferred; Claude (`claude-opus-5-6` → `claude-sonnet-5-6` → `claude-opus-5-5`, high) fallback | subscription, paced |
+| `codex` | `gpt-6.2-sol`, high effort; `gpt-6.1-sol` → Luna fallback if unavailable | subscription, paced |
+| `claude` | `claude-opus-5-6`, high effort; `claude-sonnet-5-6` → `claude-opus-5-5` fallback if unavailable | subscription, paced |
+| `agy` | `gemini-pro-orchestrator-neon` (Orchestrator Neon; authoring falls back to `gemini-4-neon-high` → `gemini-helium-high` if unavailable; explicit-only) | subscription, paced (`agy -p /usage`) |
 | `kiro` | `gpt-5.6-sol`, high effort by default; exact `claude-opus-5` opt-in | subscription credits, unpaced |
+| `grok` | `grok-4.7`, high effort (Grok Build CLI; host-mode authoring only, explicit-only) | subscription (`grok login`) or `XAI_API_KEY`, unpaced |
 | `deepseek` | `deepseek/deepseek-v4-pro` via OpenRouter + [`pi`](https://github.com/badlogic/pi-mono) | pay-per-token (`OPENROUTER_API_KEY`) |
 | `minimax` | `minimax/minimax-m3` via OpenRouter + `pi` | pay-per-token (`OPENROUTER_API_KEY`) |
 
@@ -603,9 +605,14 @@ Claude authoring and reviews both default to exact `claude-opus-5-6`, on the hos
 That model needs Claude Code 2.1.354 or later; older clients report it as `unrecognized_model`.
 On the host, workers use the first `claude` on their `PATH`, so check its `claude --version`;
 the production hosts' install and update path is in `docs/production-config.md` (H27).
-Set `TAUCETI_CLAUDE_MODEL` to override reviews independently of the authoring profile.
+Only authoring falls back to another model; set `TAUCETI_CLAUDE_MODEL` to override reviews
+independently of the authoring profile, for example on an account without that model.
 
-Set a default with `TAUCETI_AGENT`. Kiro and the OpenRouter agents are unpaced
+The default Codex model, `gpt-6.2-sol`, needs Codex 0.166.0 or later. The model is chosen with the
+first `codex` on the host's `PATH`, for Bubble rounds too, so check its `codex --version`: with an
+older client, rounds author on a fallback model.
+
+Set a default with `TAUCETI_AGENT`. Kiro, Grok and the OpenRouter agents are unpaced
 and never run on their own; you have to ask for them by name. Kiro always passes
 an exact model ID and first checks that the logged-in account advertises it—its
 Auto router is never used. For example:
@@ -621,7 +628,7 @@ TauCeti isolates Kiro's browser-login store so the persisted login cannot take
 precedence over the key.
 
 For an explicit provider, `--author-model` and `--author-effort` override the
-profile for one run. Pinning a Codex model also disables the automatic Luna
+profile for one run. Pinning a Codex model also disables the automatic
 fallback. Every authoring launch prints its effective provider, model, effort,
 and sandbox.
 
@@ -921,6 +928,8 @@ in `workers.toml`. Keep the raw API key out of that file.
 - [Inside the sandbox](docs/sandbox.md): what `--bubble` enforces, Lake caches,
   and macOS credential handling.
 - [Docker deployment](docs/docker.md): the unattended Compose deployment.
+- [Incident records](docs/incidents.md): the opt-in local record of a repair
+  round that left nothing on its forge, and of a spent attempt budget.
 - [Roadmap reports](docs/roadmap-reports.md): how a worker reports a wrong
   roadmap statement.
 
@@ -951,4 +960,4 @@ Use `tauceti work --self-tested` (or `self_tested = true` in a worker definition
 
 An agent whose workspace `gh` refuses `gh pr edit --body` but allows comments (some contributor sandboxes do) is told not to ask a maintainer to edit the description. For a `quality-pass` finding it posts the whole `Quality pass:` block in its reply on the finding's thread, which the rubric accepts as the author's report (TauCetiReview `runner/quality_pass_comments.py`). Forgejo rounds get no such instruction, since Forgejo lets a PR's poster edit its body.
 
-Agents run three of the PR template's quality-pass checks by default, Q1, Q2 and Q5, and begin each other line `declined — not run`. Use `tauceti work --full-quality` (or `full_quality = true` in a worker definition) to have them run all five.
+Agents run all five of the PR template's quality-pass checks by default. Use `tauceti work --not-full-quality` (or `full_quality = false` in a worker definition, or `TAUCETI_FULL_QUALITY=0`) to have them run only Q1, Q2 and Q5, the duplicate and proof-length checks, and begin each other line `declined — not run`. `--full-quality` and `full_quality = true` are still accepted: they ask for all five explicitly, and so override an inherited `TAUCETI_FULL_QUALITY=0`.
