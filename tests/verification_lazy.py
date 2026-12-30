@@ -345,6 +345,13 @@ class Graph(Fixture):
         self.assertEqual(result["phases"]["build"]["lazy"]["mode"], "lazy")
         self.assertEqual(self.calls()[-1], "build --iofail +TauCeti +TauCeti.B AXIOMS=")
 
+    def test_deletion_with_dangling_symlink_keeps_full_build(self):
+        self.library(A=[], Z=[])
+        fixtures.git(self.root, "rm", "-q", "TauCeti/A.lean", "TauCeti/Z.lean")
+        (self.root / "TauCeti/Z.lean").symlink_to("missing")
+        selected = verification.scope(self.root, self.base, "ordinary")
+        self.assertEqual(lazy.plan(self.root, selected).mode, "full")
+
     def test_deletion_with_other_full_scope_reasons_keeps_the_whole_library_build(self):
         self.library(A=[], Z=[])
         # "TauCeti/A.lean" sorts before "lean-toolchain" and "scripts/Extra.lean", so scope["reason"]
