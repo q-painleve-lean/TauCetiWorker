@@ -368,6 +368,28 @@ class GlobalMaintenance(unittest.TestCase):
             )
         self.assertEqual(peer_claims.fixed_heads("forgejo:one/project", 7), set(), "no shared directory")
 
+    def test_qpainleve_can_continue_past_existing_fix_history_without_recording_more(self):
+        from tauceti_worker import peer_claims
+        from tauceti_worker.survey import Candidate
+
+        with (
+            tempfile.TemporaryDirectory() as shared,
+            patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=shared, QPAINLEVE_UNLIMITED_FIX_ROUNDS="1"),
+            patch.object(work, "TAUCETI", "q-painleve-lean/QPainleve"),
+        ):
+            scope = work._claim_scope(self.w)
+            for n in range(work.MAX_FIX_ROUNDS_WITHOUT_APPROVAL):
+                peer_claims.note_fixed_head(scope, 10, f"{n:040x}")
+            before = peer_claims.fixed_heads(scope, 10)
+            candidate = Candidate(10, HEAD)
+            self.assertFalse(work._fix_cap_spent(self.w, candidate))
+            self.assertFalse(work._fix_cap_reached(self.w, candidate))
+            self.assertEqual(peer_claims.fixed_heads(scope, 10), before)
+            with patch.dict(os.environ, QPAINLEVE_UNLIMITED_FIX_ROUNDS="0"):
+                self.assertTrue(work._fix_cap_reached(self.w, candidate))
+            with patch.object(work, "TAUCETI", "TauCetiProject/TauCeti"):
+                self.assertTrue(work._fix_cap_spent(self.w, candidate))
+
     def test_the_fix_cap_counts_distinct_heads_per_pr(self):
         from tauceti_worker import peer_claims
         from tauceti_worker.constants import MAX_FIX_ROUNDS_WITHOUT_APPROVAL
