@@ -319,3 +319,12 @@ intended state. None was changed by the survey.
   nothing listens.
 - Backup sprawl: 27 copies of chungus2 `workers.toml`, 22 of tauchonki fleet config, 9 of
   tauchonki2's repair environments.
+
+## QPainleve downstream fix workers
+
+On the QPainleve fix host, add `QPAINLEVE_UNLIMITED_FIX_ROUNDS = "1"` to the existing
+`env` table of `qp-fix-1` and `qp-fix-2` in `~/.config/qpainleve/workers.toml`.
+Run `tauceti-qpainleve workers apply --check && tauceti-qpainleve workers apply`.
+The next rounds can keep repairing successive PR heads without closing after six
+rounds. Remove the setting and apply again to restore the cap. Earlier fix history
+is retained, and rounds with the switch enabled add no new entries.

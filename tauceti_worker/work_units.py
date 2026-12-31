@@ -333,8 +333,14 @@ def _note_published(w, pr: int, head: str, at: float, *, shared: bool = True) ->
             pass
 
 
+def _unlimited_fix_rounds() -> bool:
+    return TAUCETI == "q-painleve-lean/QPainleve" and os.environ.get("QPAINLEVE_UNLIMITED_FIX_ROUNDS") == "1"
+
+
 def _fix_cap_spent(w, c: Candidate) -> bool:
     """Whether review already sent back MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads of this PR on this host."""
+    if _unlimited_fix_rounds():
+        return False
     return len(peer_claims.fixed_heads(_claim_scope(w), c.pr) - {c.head}) >= MAX_FIX_ROUNDS_WITHOUT_APPROVAL
 
 
@@ -346,6 +352,8 @@ def _fix_cap_reached(w, c: Candidate) -> bool:
     (peer_claims.note_approved_head), so MAX_FIX_ROUNDS_WITHOUT_APPROVAL other heads mean that many
     fix and review cycles without an approval. At the cap the fleet closes a PR it maintains
     (_close_capped_pr) and stops offering fix rounds for anyone else's."""
+    if _unlimited_fix_rounds():
+        return False
     if _fix_cap_spent(w, c):
         return True
     peer_claims.note_fixed_head(_claim_scope(w), c.pr, c.head)
